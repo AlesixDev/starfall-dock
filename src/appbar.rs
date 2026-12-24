@@ -1,16 +1,3 @@
-//! Registration as a shell AppBar.
-//!
-//! Without this the dock is just a `WS_EX_TOPMOST` window: it floats on top,
-//! but a maximized window still takes the whole work area and the dock covers
-//! its bottom strip. Registering with `ABM_NEW` + `ABM_SETPOS` makes Windows
-//! shrink the work area, so maximized windows stop at the top edge of the bar.
-//! That is what makes the dock the system bar rather than something stuck on
-//! top.
-//!
-//! The reserved rect is computed against the **monitor rect**, never against
-//! `SPI_GETWORKAREA`: the work area already includes our own reservation, and
-//! feeding it back would make the dock climb a bit more on every recalculation.
-
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::UI::Shell::{
     ABE_BOTTOM, ABE_TOP, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, ABM_WINDOWPOSCHANGED,

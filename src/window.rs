@@ -1,11 +1,3 @@
-//! Layered window, presentation surface and message dispatch.
-//!
-//! The window is `WS_POPUP` with `WS_EX_LAYERED`, `WS_EX_TOOLWINDOW`,
-//! `WS_EX_NOACTIVATE` and `WS_EX_TOPMOST`: it does not appear in Alt-Tab or the
-//! taskbar and never steals focus. All the content is composed in a `Pixmap`
-//! and presented in one go with `UpdateLayeredWindow`, so there is no
-//! `WM_PAINT` and no background to erase.
-
 use std::sync::OnceLock;
 
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};

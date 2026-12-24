@@ -1,9 +1,3 @@
-//! Dragging something onto the dock. Windows sends no `WM_MOUSEMOVE` during a
-//! drag: we have to register as a drop target to find out. The dock does not
-//! keep what is dragged; it shows itself and, when the drag lingers over an
-//! icon, brings that app to the front so it can be dropped there, as the
-//! taskbar does.
-
 use windows::Win32::Foundation::{HWND, POINT, POINTL};
 use windows::Win32::System::Com::IDataObject;
 use windows::Win32::System::Ole::{

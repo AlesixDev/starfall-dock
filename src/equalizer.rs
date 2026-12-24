@@ -1,10 +1,3 @@
-//! Equalizer: how loud each band is, from bass to treble, in what comes out of
-//! the speakers.
-//!
-//! It reads the Windows output mix (loopback), not the microphone, and the
-//! audio is discarded as soon as it is measured. The thread sleeps except
-//! between `start` and `stop`.
-
 use std::f32::consts::PI;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering};

@@ -1,11 +1,3 @@
-//! Top bar: the current song in the center; on the right, the tray icons folded
-//! behind an arrow, the system status and the clock.
-//!
-//! It follows the dock's pattern (layered window, shell appbar, a `Pixmap`
-//! presented whole) but with its own state: it only shares the thread. The
-//! window is taller than the bar to make room for the tooltips and the tray
-//! panel; whatever is not drawn stays at alpha 0 and lets the mouse through.
-
 use std::cell::Cell;
 
 use tiny_skia::{Color, FilterQuality, Pixmap, PixmapPaint, Rect, Transform};

@@ -1,6 +1,3 @@
-//! What the taskbar showed next to the clock: time, network, volume and
-//! battery.
-
 use windows::Networking::Connectivity::{NetworkConnectivityLevel, NetworkInformation};
 use windows::Win32::Globalization::{
     DATE_LONGDATE, ENUM_DATE_FORMATS_FLAGS, GetDateFormatEx, GetTimeFormatEx, TIME_NOSECONDS,

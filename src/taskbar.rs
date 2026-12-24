@@ -1,15 +1,3 @@
-//! Where the taskbar pins come from.
-//!
-//! **Primary** source: the binary blob
-//! `HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Taskband\Favorites`,
-//! a sequence of concatenated ITEMIDLISTs. It is the only place that reflects
-//! the real pins on Windows 11 (including UWP/Store apps).
-//!
-//! **Fallback** source: the `.lnk` files in the Quick Launch folder, a
-//! mechanism inherited from Win7-10. It is not optional: the registry format is
-//! undocumented and may change between builds, so the `.lnk` scan is the real
-//! safety net.
-
 use std::path::{Path, PathBuf};
 
 use windows::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE, PROPERTYKEY};

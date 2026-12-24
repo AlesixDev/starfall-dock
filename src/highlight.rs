@@ -1,6 +1,3 @@
-//! The hover highlight, shared by the topbar and the menus: a single one that
-//! slides from one button to another instead of jumping.
-
 use tiny_skia::{Color, Pixmap, Rect};
 use windows::Win32::Foundation::RECT;
 

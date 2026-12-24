@@ -1,18 +1,3 @@
-//! System tray icons.
-//!
-//! Windows 11 has no API to read them, but there is a point they all go
-//! through: `Shell_NotifyIcon` looks for the `Shell_TrayWnd` window and sends
-//! it a `WM_COPYDATA`. Here we create a window of that same class, above the
-//! real one in Z order so that `FindWindow` finds it first; each message is
-//! recorded and **forwarded** to Explorer, which keeps working as usual. It is
-//! the technique used by YASB and Zebar, and it injects nothing.
-//!
-//! Icons that already existed don't announce themselves again: broadcasting
-//! `TaskbarCreated` asks the apps to register once more.
-//!
-//! The spy window receives messages in the middle of our own `SHAppBarMessage`
-//! calls, so it never touches `AppState`: its state is separate.
-
 use std::cell::{Cell, RefCell};
 
 use tiny_skia::Pixmap;

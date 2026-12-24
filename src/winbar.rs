@@ -1,21 +1,3 @@
-//! Hides the Windows taskbar while the dock is running.
-//!
-//! Nothing has to be injected into `explorer.exe`. It takes two steps that are
-//! not enough on their own, but are together:
-//!
-//! 1. `ABM_SETSTATE(ABS_AUTOHIDE)` frees the strip of the work area, even
-//!    though the XAML bar is still drawn.
-//! 2. `ShowWindow(SW_HIDE)` on `Shell_TrayWnd` (and `Shell_SecondaryTrayWnd` on
-//!    the other monitors) stops drawing it.
-//!
-//! Explorer may show it again on its own; an out-of-context `SetWinEventHook`
-//! reports it and we hide it again, without polling.
-//!
-//! Both changes outlive our process, so they must always be undone: on exit, on
-//! sign-out and, if the dock dies suddenly, from a second process (`--guard`)
-//! that just waits for the first one to end. The original state is saved to
-//! disk so it is never lost.
-
 use std::os::windows::process::CommandExt as _;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};

@@ -1,8 +1,3 @@
-//! Magnification and sliding, both as exponential smoothing towards a target.
-//! There is no thread or runtime: the 16ms timer is armed only while something
-//! is moving and killed as soon as everything settles (see
-//! `window::ensure_anim_timer`), which is what keeps idle CPU at 0%.
-
 use crate::render::{INFLUENCE_ICONS, MAX_MAG, Metrics};
 use crate::{AppState, AutohidePhase};
 

@@ -1,10 +1,3 @@
-//! Icon extraction and cache.
-//!
-//! Every icon is obtained via GDI (`HBITMAP`/`HICON` → `GetDIBits`): no image
-//! file is ever decoded, so no decoding crate is needed. Icons are cached once
-//! at a fixed source size (`SOURCE_PX`) and rescaled when rendering; the shell
-//! is never queried again on DPI changes.
-
 use std::collections::HashMap;
 
 use tiny_skia::Pixmap;

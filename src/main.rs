@@ -1,11 +1,3 @@
-//! starfall-dock: a macOS-style bottom dock for Windows, in pure Win32.
-//!
-//! No GUI framework and no async runtime: a single UI thread, a single
-//! `AppState` and a message loop that blocks in `MsgWaitForMultipleObjectsEx`
-//! until a message arrives or a pin watch is signaled. The few helper threads
-//! (`media`, `equalizer`, `tray`, `power`) never touch that state and sleep
-//! until there is something to do. That is why idle CPU is 0%.
-
 #![windows_subsystem = "windows"]
 
 mod animation;

@@ -1,15 +1,3 @@
-//! Detection of open apps, and activating/minimizing them.
-//!
-//! The unit is the **window**, not the process: we enumerate the same ones the
-//! taskbar would show and assign each to a pin or, if there is none, to a dock
-//! item of its own. Starting from processes would mark apps that only run in
-//! the background as open, and would miss UWP apps, whose window belongs to
-//! `ApplicationFrameHost.exe`.
-//!
-//! Identity is the AppUserModelID when there is one and the executable path
-//! otherwise. Refreshes are triggered by the shell hook (`window.rs`), with a
-//! slow timer as backup.
-
 use std::path::{Path, PathBuf};
 
 use windows::Win32::Foundation::{ERROR_SUCCESS, HWND, LPARAM, WPARAM};

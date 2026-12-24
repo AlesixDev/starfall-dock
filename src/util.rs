@@ -1,6 +1,3 @@
-//! Minimal shared utilities: UTF-16 strings, coordinates packed in messages and
-//! RAII guards for system handles, so that no error path leaks.
-
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM};
 use windows::Win32::Graphics::Gdi::{DeleteObject, HGDIOBJ};
 use windows::Win32::System::Registry::{HKEY, RegCloseKey};

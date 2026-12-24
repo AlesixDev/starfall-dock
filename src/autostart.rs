@@ -1,7 +1,3 @@
-//! Start with Windows: a value in the user's `Run` key, no administrator rights
-//! needed. The registry is the only source of truth; it is not copied to the
-//! config so the two can never disagree.
-
 use std::path::Path;
 
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};

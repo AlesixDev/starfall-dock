@@ -1,11 +1,3 @@
-//! Custom context menu: rounded corners and acrylic background, in the colors
-//! of the dock and the topbar.
-//!
-//! Native menus support neither transparency nor blur. This is a regular window
-//! (not layered, because DWM puts the blur behind what we paint with alpha)
-//! with its own modal loop, so it is used just like `TrackPopupMenu`: call it
-//! and it returns the choice.
-
 use std::cell::Cell;
 
 use tiny_skia::{Color, Pixmap, Rect};

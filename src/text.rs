@@ -1,13 +1,3 @@
-//! Text on a translucent `Pixmap`, in Geist and with DirectWrite.
-//!
-//! tiny-skia does not rasterize fonts, and GDI distorts small letters to fit
-//! them to the pixel grid. DirectWrite respects their shape and also finds a
-//! replacement on its own for what Geist lacks (Japanese, emoji…), which does
-//! show up in window titles.
-//!
-//! Direct2D draws white on black in a separate bitmap, and that brightness is
-//! used as coverage to composite the color onto the `Pixmap`.
-
 use tiny_skia::Pixmap;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct2D::Common::{

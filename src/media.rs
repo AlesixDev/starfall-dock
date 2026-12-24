@@ -1,11 +1,3 @@
-//! What is playing, according to the Windows media controls: the same data the
-//! volume panel shows, whether it comes from Spotify, the browser or any other
-//! app.
-//!
-//! Everything happens on its own thread, which sleeps until Windows reports a
-//! change. Queries wait for an answer from the playing app, and a hung one must
-//! not freeze the dock.
-
 use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};

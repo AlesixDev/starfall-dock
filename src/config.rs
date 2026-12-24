@@ -1,8 +1,3 @@
-//! On-disk configuration: `%APPDATA%\starfall-dock\config.toml`.
-//!
-//! If the file is missing or does not parse, the defaults are used and written
-//! right away, so the user has a template to edit.
-
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 

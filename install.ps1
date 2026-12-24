@@ -1,8 +1,3 @@
-# Installs, updates or uninstalls starfall-dock for the current user.
-# Does not need administrator rights.
-#
-#   powershell -ExecutionPolicy Bypass -File install.ps1
-#   powershell -ExecutionPolicy Bypass -File install.ps1 -Uninstall
 param([switch]$Uninstall)
 $ErrorActionPreference = 'Stop'
 
