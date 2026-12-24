@@ -1,0 +1,129 @@
+<div align="center">
+  <img src="./assets/logo.svg" alt="" width="104" />
+  <h1>starfall-dock</h1>
+  <p><b>A macOS-style dock and top bar for Windows, in pure Win32.</b></p>
+  <p>It takes the place of the Windows taskbar: your pinned and open apps at the bottom; the clock, tray, system status and current song at the top. Written in Rust, with no GUI framework and no browser engine.</p>
+  <p>
+    <img src="https://img.shields.io/badge/Rust-2024-303030?logo=rust&amp;labelColor=161616&amp;logoColor=white" alt="Rust, 2024 edition" />
+    <img src="https://img.shields.io/badge/Windows-11-303030?labelColor=161616" alt="Windows 11" />
+    <img src="https://img.shields.io/badge/UI-Win32-303030?labelColor=161616" alt="Win32 UI" />
+    <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-303030?labelColor=161616" alt="MIT license" /></a>
+  </p>
+  <p>
+    <a href="#-getting-started"><b>Getting started</b></a> ·
+    <a href="#-configuration">Configuration</a> ·
+    <a href="https://github.com/evanbnett/starfall-dock/issues">Issues</a>
+  </p>
+</div>
+
+## <img src=".github/icons/layout-grid.svg" width="20" height="20" alt="" /> Features
+
+### <img src=".github/icons/panel-bottom.svg" width="16" height="16" alt="" /> Dock
+- Shows the apps you already pinned to the taskbar, Store apps included, and updates when you pin or unpin one
+- Open apps without a pin join them while they have a window, and a dot marks what is running
+- Icons grow under the cursor, and the dock hides itself when you are not using it
+- Recycle Bin and Show desktop, always at hand
+
+### <img src=".github/icons/panel-top.svg" width="16" height="16" alt="" /> Top bar
+- Clock, network, volume and battery, with the details in a tooltip
+- The current song from any app that uses the Windows media controls, with its cover and a live equalizer
+- System tray icons, folded behind an arrow
+- A power menu to lock, sleep, hibernate, sign out, restart or shut down
+
+### <img src=".github/icons/layers.svg" width="16" height="16" alt="" /> Integration
+- Hides the Windows taskbar while it runs and puts it back on exit, even after a crash
+- Steps aside for fullscreen games and video
+- Can reserve its space, so maximized windows stop at its edge
+- Its own context menus, with rounded corners and an acrylic background
+
+## <img src=".github/icons/mouse-pointer-click.svg" width="20" height="20" alt="" /> Controls
+
+| Where | Action | What it does |
+|---|---|---|
+| **App icon** | Click | Opens the app, brings it to the front, or minimizes it. With several windows, moves on to the next |
+| | Right click | Lists its windows, opens another, runs it as administrator, shows its file or closes it |
+| | Drag something over it | Brings the app to the front so you can drop it there |
+| **Song** | Click | Play or pause |
+| **System status** | Click | Opens quick settings |
+| | Scroll | Changes the volume |
+| | Middle click | Mutes |
+| **Clock** | Click | Opens notifications and the calendar |
+| **Empty area** | Right click | Opens the dock menu: auto-hide, top bar, taskbar, start with Windows and exit |
+
+> [!NOTE]
+> The menus and tooltips are in Spanish for now.
+
+## <img src=".github/icons/download.svg" width="20" height="20" alt="" /> Getting started
+
+Requires **Windows 11** and **Rust 1.88+** with the MSVC toolchain and the Windows SDK, both part of the [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/).
+
+```powershell
+git clone https://github.com/evanbnett/starfall-dock
+cd starfall-dock
+powershell -ExecutionPolicy Bypass -File install.ps1
+```
+
+The script builds the dock, installs it for the current user and starts it. It needs no administrator rights. Run it again to update.
+
+To uninstall, use **Settings › Apps** or:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File install.ps1 -Uninstall
+```
+
+Your settings are kept.
+
+### Run without installing
+
+```powershell
+cargo run --release
+```
+
+## <img src=".github/icons/sliders-horizontal.svg" width="20" height="20" alt="" /> Configuration
+
+The main switches are in the dock menu. Everything else lives in `%APPDATA%\starfall-dock\config.toml`, created on first launch and read at startup.
+
+| Key | Default | What it does |
+|---|---|---|
+| `autohide` | `true` | Hide the dock when it is not in use |
+| `show_topbar` | `true` | Show the top bar |
+| `hide_taskbar` | `true` | Hide the Windows taskbar while the dock runs |
+| `reserve_space` | `true` | Keep maximized windows from covering the dock. Only applies with `autohide` off |
+| `show_trash` | `true` | Show the Recycle Bin |
+| `show_desktop` | `true` | Show the Show desktop button |
+| `icon_size` | `40` | Icon size at 100% scaling, from 16 to 256 |
+| `tooltip_delay_ms` | `500` | Delay before a tooltip appears, up to 5000 |
+
+## <img src=".github/icons/life-buoy.svg" width="20" height="20" alt="" /> Troubleshooting
+
+**The Windows taskbar did not come back.** Quit the dock and run:
+
+```powershell
+& "$env:LOCALAPPDATA\Programs\starfall-dock\starfall-dock.exe" --restore
+```
+
+**Something else is wrong.** Start the dock with the `STARFALL_DEBUG` environment variable set, and it writes a log to `%TEMP%\starfall-dock.log`. It includes window and app names, so read it before sharing it.
+
+The dock and the top bar only appear on the primary monitor.
+
+## <img src=".github/icons/layers.svg" width="20" height="20" alt="" /> Architecture
+
+One UI thread and one message loop that sleeps until something happens. Animation timers run only while something is moving, and slow work such as media and audio stays on helper threads.
+
+| Area | Modules | Technology |
+|---|---|---|
+| Dock | `window`, `render`, `animation`, `drag` | Layered window, [tiny-skia](https://github.com/linebender/tiny-skia) |
+| Apps and pins | `apps`, `taskbar`, `icons` | Windows shell, registry |
+| Top bar | `topbar`, `tray`, `sysinfo`, `media`, `equalizer` | Shell messages, WinRT, WASAPI loopback |
+| Menus | `menu`, `power`, `highlight` | Acrylic blur from DWM |
+| Text | `text` | DirectWrite and Direct2D, set in Geist |
+| Taskbar and startup | `appbar`, `winbar`, `autostart`, `shell` | AppBar API, a guard process |
+
+```powershell
+cargo test
+cargo clippy --all-targets
+```
+
+## <img src=".github/icons/info.svg" width="20" height="20" alt="" /> License
+
+Released under the [MIT license](LICENSE). The embedded [Geist](https://github.com/vercel/geist-font) font is under the [SIL Open Font License](assets/Geist-OFL.txt). The README icons come from [Lucide](https://lucide.dev) ([ISC](.github/icons/LICENSE)).
