@@ -1,0 +1,1140 @@
+//! Top bar: the current song in the center; on the right, the tray icons folded
+//! behind an arrow, the system status and the clock.
+//!
+//! It follows the dock's pattern (layered window, shell appbar, a `Pixmap`
+//! presented whole) but with its own state: it only shares the thread. The
+//! window is taller than the bar to make room for the tooltips and the tray
+//! panel; whatever is not drawn stays at alpha 0 and lets the mouse through.
+
+use std::cell::Cell;
+
+use tiny_skia::{Color, FilterQuality, Pixmap, PixmapPaint, Rect, Transform};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
+    KEYEVENTF_KEYUP, SendInput, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VIRTUAL_KEY,
+    VK_ESCAPE, VK_LBUTTON, VK_LWIN, VK_MBUTTON, VK_RBUTTON,
+};
+use windows::Win32::UI::Shell::{ABE_TOP, ABN_FULLSCREENAPP, ABN_POSCHANGED};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetCursorPos,
+    GetForegroundWindow, GetWindowLongPtrW, HWND_BOTTOM, HWND_TOPMOST, IDC_ARROW, KillTimer,
+    LoadCursorW, PostMessageW, RegisterClassW, SW_SHOWNOACTIVATE, SetTimer, SetWindowLongPtrW,
+    ShowWindow, WM_APP, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_NCDESTROY, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+};
+use windows::core::PCWSTR;
+
+use crate::appbar::{self, WM_APP_APPBAR};
+use crate::equalizer::{self, WM_APP_LEVELS};
+use crate::highlight::{ANIM_MS, Highlight, Spot, hover_color};
+use crate::media::{self, Track, WM_APP_MEDIA};
+use crate::render::{WHITE, bar_color, clear_rect, draw_rounded, fill_rect, fill_rounded};
+use crate::sysinfo::{Battery, Network, Sampler, Snapshot, Volume};
+use crate::text::{Font, TextRenderer};
+use crate::tray;
+use crate::util::{pack, set_z, unpack_point, wide};
+use crate::window::DibSection;
+
+/// Explorer restarted: the appbar has to be registered again.
+const WM_APP_REREGISTER: u32 = WM_APP + 11;
+
+const TIMER_TICK: usize = 1;
+const TIMER_TOOLTIP: usize = 2;
+const TICK_MS: u32 = 1_000;
+/// A tray change shows up right away without every message repainting.
+const TIMER_TRAY: usize = 3;
+const TRAY_MS: u32 = 100;
+
+/// Runs only while the panel is open: the window never takes focus, so nobody
+/// tells us about a click outside.
+const TIMER_PANEL: usize = 4;
+const PANEL_MS: u32 = 40;
+
+/// Runs only while the highlight is moving or fading.
+const TIMER_ANIM: usize = 5;
+
+const BAR_H: f32 = 30.0;
+const TIP_H: f32 = 26.0;
+const TIP_GAP: f32 = 6.0;
+const ICON: f32 = 16.0;
+/// Tray panel cell and how many fit per row.
+const CELL: f32 = 36.0;
+const PANEL_COLUMNS: i32 = 5;
+const GLYPH_GAP: f32 = 9.0;
+/// Song cover, and maximum width of its title.
+const COVER: f32 = 20.0;
+const TITLE_MAX: f32 = 280.0;
+/// Equalizer bars.
+const EQ_BAR: f32 = 3.0;
+const EQ_GAP: f32 = 2.0;
+const EQ_H: f32 = 16.0;
+/// Musical note, for media without a cover.
+const NOTE: &str = "\u{E8D6}";
+const DIMMED: [u8; 3] = [150, 150, 158];
+const VOLUME_STEP: f32 = 0.02;
+
+thread_local! {
+    static BAR: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// Arrow that opens the tray panel.
+    Chevron,
+    /// Panel icon: index into the `tray` list.
+    Tray(usize),
+    /// Network, volume and battery, as a single button.
+    Status,
+    Clock,
+    /// Opens the power menu.
+    Power,
+    /// Current song.
+    Media,
+}
+
+struct Segment {
+    kind: Kind,
+    left: i32,
+    right: i32,
+    glyphs: Vec<char>,
+    text: String,
+}
+
+/// Open panel, in window coordinates.
+#[derive(Default)]
+struct Panel {
+    rect: RECT,
+    cells: Vec<(usize, RECT)>,
+}
+
+fn contains(rect: &RECT, x: i32, y: i32) -> bool {
+    (rect.left..rect.right).contains(&x) && (rect.top..rect.bottom).contains(&y)
+}
+
+fn to_rect(r: &RECT) -> Option<Rect> {
+    Rect::from_ltrb(r.left as f32, r.top as f32, r.right as f32, r.bottom as f32)
+}
+
+struct Topbar {
+    hwnd: HWND,
+    /// Dock window, which owns the app menu.
+    dock: HWND,
+    tooltip_delay: u32,
+    scale: f32,
+    width: i32,
+    top: i32,
+    pixmap: Pixmap,
+    dib: Option<DibSection>,
+    text: Option<TextRenderer>,
+    sampler: Sampler,
+    info: Snapshot,
+    track: Option<Track>,
+    levels: [u8; equalizer::BANDS],
+    segments: Vec<Segment>,
+    /// `Some` while the panel is open.
+    panel: Option<Panel>,
+    /// Active window when it was opened: if it changes, the panel closes.
+    panel_foreground: HWND,
+    hovered: Option<Kind>,
+    highlight: Option<Highlight>,
+    /// `TIMER_ANIM` is armed.
+    animating: bool,
+    /// The power button was pressed and not yet released.
+    power_down: bool,
+    tooltip: bool,
+    tracking: bool,
+    fullscreen: bool,
+    registered: bool,
+    /// `ABM_SETPOS` may send us back an `ABN_POSCHANGED`.
+    laying_out: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Lifecycle
+// ---------------------------------------------------------------------------
+
+pub fn is_open() -> bool {
+    !BAR.get().is_invalid()
+}
+
+pub fn open(dock: HWND, tooltip_delay: u32) {
+    if is_open() {
+        return;
+    }
+    let Some(pixmap) = Pixmap::new(1, 1) else {
+        return;
+    };
+    unsafe {
+        let class = wide("StarfallTopbarWindow");
+        let wc = WNDCLASSW {
+            style: CS_DBLCLKS,
+            lpfnWndProc: Some(wndproc),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            lpszClassName: PCWSTR(class.as_ptr()),
+            ..Default::default()
+        };
+        // Fails if it was already opened in this process: the class is still
+        // there.
+        RegisterClassW(&wc);
+        let title = wide("starfall-topbar");
+        let Ok(hwnd) = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
+            PCWSTR(class.as_ptr()),
+            PCWSTR(title.as_ptr()),
+            WS_POPUP,
+            0,
+            0,
+            1,
+            1,
+            None,
+            None,
+            None,
+            None,
+        ) else {
+            return;
+        };
+
+        let mut bar = Box::new(Topbar {
+            hwnd,
+            dock,
+            tooltip_delay,
+            scale: 1.0,
+            width: 1,
+            top: 0,
+            pixmap,
+            dib: None,
+            text: None,
+            sampler: Sampler::default(),
+            info: Snapshot::default(),
+            track: media::current(),
+            levels: [0; equalizer::BANDS],
+            segments: Vec::new(),
+            panel: None,
+            panel_foreground: HWND::default(),
+            hovered: None,
+            highlight: None,
+            animating: false,
+            power_down: false,
+            tooltip: false,
+            tracking: false,
+            fullscreen: false,
+            registered: appbar::add(hwnd, ABE_TOP),
+            laying_out: false,
+        });
+        bar.info = bar.sampler.sample();
+        bar.relayout();
+        bar.sync_equalizer();
+        BAR.set(hwnd);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(bar) as isize);
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        SetTimer(Some(hwnd), TIMER_TICK, TICK_MS, None);
+        media::start(hwnd);
+    }
+    tray::start();
+}
+
+pub fn close() {
+    tray::stop();
+    media::stop();
+    equalizer::stop();
+    let hwnd = BAR.replace(HWND::default());
+    if !hwnd.is_invalid() {
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+}
+
+/// Reports that the tray changed. Safe from anywhere on the thread: it only
+/// arms a timer.
+pub fn tray_changed() {
+    if is_open() {
+        unsafe { SetTimer(Some(BAR.get()), TIMER_TRAY, TRAY_MS, None) };
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Layout and drawing
+// ---------------------------------------------------------------------------
+
+fn network_glyph(net: &Network) -> char {
+    match (&net.name, net.wifi_bars) {
+        (None, _) => '\u{F384}',
+        (_, None) => '\u{E839}',
+        (_, Some(0..=1)) => '\u{E872}',
+        (_, Some(2)) => '\u{E873}',
+        (_, Some(3)) => '\u{E874}',
+        (_, Some(_)) => '\u{E701}',
+    }
+}
+
+fn volume_glyph(v: &Volume) -> char {
+    match (v.muted, v.percent) {
+        (true, _) => '\u{E74F}',
+        (_, 0) => '\u{E992}',
+        (_, 1..=33) => '\u{E993}',
+        (_, 34..=66) => '\u{E994}',
+        _ => '\u{E995}',
+    }
+}
+
+fn battery_glyph(b: &Battery) -> char {
+    const PLAIN: [char; 11] = [
+        '\u{E850}', '\u{E851}', '\u{E852}', '\u{E853}', '\u{E854}', '\u{E855}', '\u{E856}',
+        '\u{E857}', '\u{E858}', '\u{E859}', '\u{E83F}',
+    ];
+    const PLUGGED: [char; 11] = [
+        '\u{E85A}', '\u{E85B}', '\u{E85C}', '\u{E85D}', '\u{E85E}', '\u{E85F}', '\u{E860}',
+        '\u{E861}', '\u{E862}', '\u{E83E}', '\u{EA93}',
+    ];
+    let level = (b.percent.min(100) / 10) as usize;
+    if b.plugged {
+        PLUGGED[level]
+    } else {
+        PLAIN[level]
+    }
+}
+
+impl Topbar {
+    fn px(&self, logical: f32) -> i32 {
+        (logical * self.scale).round() as i32
+    }
+
+    fn relayout(&mut self) {
+        if self.laying_out {
+            return;
+        }
+        self.laying_out = true;
+        let dpi = crate::window::window_dpi(self.hwnd);
+        let scale = dpi as f32 / 96.0;
+        let monitor = appbar::monitor_rect();
+        let bar_h = (BAR_H * scale).round() as i32;
+        let rect = if self.registered {
+            appbar::reserve_edge(self.hwnd, ABE_TOP, bar_h)
+        } else {
+            monitor
+        };
+        let width = monitor.right - monitor.left;
+        if scale != self.scale || width != self.width || self.text.is_none() {
+            self.scale = scale;
+            self.width = width;
+            self.text = TextRenderer::new(width, bar_h, scale);
+            media::set_cover_size(self.px(COVER) as u32);
+        }
+        self.top = rect.top;
+        self.set_z();
+        self.laying_out = false;
+        self.redraw();
+    }
+
+    /// The height depends on whether the panel is open and how many rows it
+    /// has.
+    fn ensure_surface(&mut self) {
+        let below = self.px(TIP_GAP) + self.px(TIP_H);
+        let height = below
+            + self
+                .panel
+                .as_ref()
+                .map_or(self.px(BAR_H), |p| p.rect.bottom);
+        let dpi = (self.scale * 96.0).round() as u32;
+        if self
+            .dib
+            .as_ref()
+            .is_some_and(|d| d.matches(self.width, height, dpi))
+        {
+            return;
+        }
+        if let Some(pixmap) = Pixmap::new(self.width as u32, height as u32) {
+            self.pixmap = pixmap;
+        }
+        self.dib = DibSection::new(self.width, height, dpi);
+    }
+
+    fn set_z(&self) {
+        let after = if self.fullscreen {
+            HWND_BOTTOM
+        } else {
+            HWND_TOPMOST
+        };
+        set_z(self.hwnd, after);
+    }
+
+    /// Right to left: the clock stays fixed near the edge and whatever changes
+    /// width pushes towards the center.
+    fn build_segments(&mut self) {
+        let Some(text) = &self.text else {
+            return;
+        };
+        let pad = self.px(8.0);
+        let glyph_gap = self.px(GLYPH_GAP);
+        let mut right = self.width - self.px(6.0);
+        let mut segments = Vec::new();
+
+        let mut push = |kind, glyphs: Vec<char>, label: String| {
+            let mut w = pad * 2 + glyph_gap * (glyphs.len() as i32 - 1).max(0);
+            for g in &glyphs {
+                w += text.measure(Font::Icon, g.encode_utf8(&mut [0; 4])).0;
+            }
+            if !label.is_empty() {
+                w += text.measure(Font::Text, &label).0;
+            }
+            segments.push(Segment {
+                kind,
+                left: right - w,
+                right,
+                glyphs,
+                text: label,
+            });
+            right -= w;
+        };
+
+        push(Kind::Power, vec!['\u{E7E8}'], String::new());
+        push(Kind::Clock, Vec::new(), self.info.clock.clone());
+        let mut status = vec![network_glyph(&self.info.network)];
+        status.extend(self.info.volume.as_ref().map(volume_glyph));
+        status.extend(self.info.battery.as_ref().map(battery_glyph));
+        push(Kind::Status, status, String::new());
+        if tray::with_icons(|icons| icons.iter().any(|i| i.shown())) {
+            let glyph = if self.panel.is_some() {
+                '\u{E70E}'
+            } else {
+                '\u{E70D}'
+            };
+            push(Kind::Chevron, vec![glyph], String::new());
+        }
+
+        if let Some(track) = &self.track {
+            // Centered on the screen: the title is cut before it touches what
+            // is on the right.
+            let fixed = pad * 2 + self.px(COVER) + pad + pad + self.eq_width();
+            let center = self.width / 2;
+            let room = ((right - pad - center) * 2 - fixed).min(self.px(TITLE_MAX));
+            if room > 0 {
+                let label = ellipsize(&track.title, |s| text.measure(Font::Text, s).0 <= room);
+                let w = fixed + text.measure(Font::Text, &label).0;
+                segments.push(Segment {
+                    kind: Kind::Media,
+                    left: center - w / 2,
+                    right: center - w / 2 + w,
+                    glyphs: Vec::new(),
+                    text: label,
+                });
+            }
+        }
+        self.segments = segments;
+    }
+
+    fn eq_width(&self) -> i32 {
+        let bands = equalizer::BANDS as i32;
+        bands * self.px(EQ_BAR) + (bands - 1) * self.px(EQ_GAP)
+    }
+
+    /// Where the bars go: at the end of the song segment.
+    fn eq_rect(&self) -> Option<RECT> {
+        let seg = self.segments.iter().find(|s| s.kind == Kind::Media)?;
+        let right = seg.right - self.px(8.0);
+        let top = (self.px(BAR_H) - self.px(EQ_H)) / 2;
+        Some(RECT {
+            left: right - self.eq_width(),
+            top,
+            right,
+            bottom: top + self.px(EQ_H),
+        })
+    }
+
+    /// Measures only while there is something to see.
+    fn sync_equalizer(&self) {
+        if self.track.as_ref().is_some_and(|t| t.playing) && !self.fullscreen {
+            equalizer::start(self.hwnd);
+        } else {
+            equalizer::stop();
+        }
+    }
+
+    /// Repaints only the bars: called up to 30 times per second.
+    fn animate_equalizer(&mut self) {
+        self.levels = equalizer::levels();
+        if self.animating {
+            // The next highlight frame repaints everything, bars included.
+            return;
+        }
+        let Some(area) = self.eq_rect() else {
+            return;
+        };
+        let hovered = self.hovered == Some(Kind::Media);
+        let Some(rect) = to_rect(&area) else {
+            return;
+        };
+        clear_rect(&mut self.pixmap, rect, bar_color());
+        if hovered {
+            fill_rect(&mut self.pixmap, rect, hover_color(1.0));
+        }
+        self.draw_equalizer(&area);
+        if let Some(dib) = &mut self.dib {
+            dib.blit_rows(&self.pixmap, area.top, area.bottom);
+            dib.push_part(self.hwnd, &area);
+        }
+    }
+
+    fn draw_equalizer(&mut self, area: &RECT) {
+        let (bar, gap) = (self.px(EQ_BAR), self.px(EQ_GAP));
+        let playing = self.track.as_ref().is_some_and(|t| t.playing);
+        let [r, g, b] = if playing { WHITE } else { DIMMED };
+        let color = Color::from_rgba8(r, g, b, 255);
+        let full = (area.bottom - area.top) as f32;
+        let mid = (area.top + area.bottom) as f32 / 2.0;
+        for (level, i) in self.levels.iter().zip(0..) {
+            // In silence a dot remains.
+            let level = *level as f32 / equalizer::FULL as f32;
+            let half = (bar as f32 + (full - bar as f32) * level) / 2.0;
+            let x = (area.left + i * (bar + gap)) as f32;
+            if let Some(rect) = Rect::from_ltrb(x, mid - half, x + bar as f32, mid + half) {
+                fill_rounded(&mut self.pixmap, rect, bar as f32 / 2.0, color);
+            }
+        }
+    }
+
+    fn chevron(&self) -> Option<RECT> {
+        let seg = self.segments.iter().find(|s| s.kind == Kind::Chevron)?;
+        Some(RECT {
+            left: seg.left,
+            top: 0,
+            right: seg.right,
+            bottom: self.px(BAR_H),
+        })
+    }
+
+    /// Places the panel under the arrow and tells `tray` where each icon ended
+    /// up.
+    fn build_panel(&mut self) {
+        let shown: Vec<usize> =
+            tray::with_icons(|icons| (0..icons.len()).filter(|&i| icons[i].shown()).collect());
+        let Some(anchor) = self.chevron() else {
+            // The last icon is gone.
+            self.panel = None;
+            return;
+        };
+        if self.panel.is_some() {
+            let (cell, pad) = (self.px(CELL), self.px(6.0));
+            let count = shown.len() as i32;
+            let columns = count.min(PANEL_COLUMNS);
+            let rows = (count + columns - 1) / columns;
+            let width = columns * cell + pad * 2;
+            let left = ((anchor.left + anchor.right - width) / 2)
+                .min(self.width - width - pad)
+                .max(pad);
+            let top = anchor.bottom + self.px(TIP_GAP);
+            let cells = shown
+                .iter()
+                .zip(0..)
+                .map(|(&index, n)| {
+                    let x = left + pad + (n % columns) * cell;
+                    let y = top + pad + (n / columns) * cell;
+                    let rect = RECT {
+                        left: x,
+                        top: y,
+                        right: x + cell,
+                        bottom: y + cell,
+                    };
+                    (index, rect)
+                })
+                .collect();
+            self.panel = Some(Panel {
+                rect: RECT {
+                    left,
+                    top,
+                    right: left + width,
+                    bottom: top + rows * cell + pad * 2,
+                },
+                cells,
+            });
+        }
+        // When folded, they are all "at" the arrow: their popups anchor there.
+        tray::with_icons(|icons| {
+            for icon in icons.iter_mut() {
+                icon.rect = anchor;
+            }
+            for (index, rect) in self.panel.iter().flat_map(|p| &p.cells) {
+                icons[*index].rect = *rect;
+            }
+            for icon in icons.iter_mut() {
+                icon.rect.top += self.top;
+                icon.rect.bottom += self.top;
+            }
+        });
+    }
+
+    fn open_panel(&mut self) {
+        self.panel = Some(Panel::default());
+        self.panel_foreground = unsafe { GetForegroundWindow() };
+        // Discards clicks from before it opened.
+        pressed_since_last_call();
+        unsafe { SetTimer(Some(self.hwnd), TIMER_PANEL, PANEL_MS, None) };
+        self.redraw();
+    }
+
+    fn close_panel(&mut self) {
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), TIMER_PANEL);
+        }
+        if self.panel.take().is_some() {
+            if matches!(self.hovered, Some(Kind::Tray(_))) {
+                self.hovered = None;
+            }
+            self.redraw();
+        }
+    }
+
+    /// Closes the panel on Escape, a click outside or another window
+    /// activating.
+    fn check_panel(&mut self) {
+        let (clicked, escape) = pressed_since_last_call();
+        let mut pt = POINT::default();
+        let foreground = unsafe {
+            let _ = GetCursorPos(&mut pt);
+            GetForegroundWindow()
+        };
+        let y = pt.y - self.top;
+        let inside = self
+            .panel
+            .as_ref()
+            .is_some_and(|p| contains(&p.rect, pt.x, y))
+            || self.chevron().is_some_and(|r| contains(&r, pt.x, y));
+        let switched = !foreground.is_invalid() && foreground != self.panel_foreground;
+        if self.panel.is_none() || escape || switched || (clicked && !inside) {
+            self.close_panel();
+        }
+    }
+
+    fn tooltip_text(&self, kind: Kind) -> String {
+        match kind {
+            Kind::Clock => self.info.date.clone(),
+            Kind::Power => "Bloquear, suspender o apagar".to_string(),
+            Kind::Media => self.track.as_ref().map_or(String::new(), |t| {
+                let mut parts = vec![t.title.as_str()];
+                parts.extend(Some(t.artist.as_str()).filter(|a| !a.is_empty()));
+                parts.extend((!t.playing).then_some("En pausa"));
+                let room = self.width - self.px(8.0) * 4;
+                ellipsize(&parts.join("  ·  "), |s| {
+                    self.text
+                        .as_ref()
+                        .is_none_or(|r| r.measure(Font::Text, s).0 <= room)
+                })
+            }),
+            Kind::Chevron if self.panel.is_some() => String::new(),
+            Kind::Chevron => "Aplicaciones en segundo plano".to_string(),
+            Kind::Tray(index) => tray::with_icons(|icons| {
+                // Some apps use several lines; there is room for one here.
+                icons
+                    .get(index)
+                    .map(|i| i.tip.lines().collect::<Vec<_>>().join(" · "))
+                    .unwrap_or_default()
+            }),
+            Kind::Status => {
+                let net = &self.info.network;
+                let mut parts = vec![match (&net.name, net.internet) {
+                    (None, _) => "Sin conexión".to_string(),
+                    (Some(name), true) => name.clone(),
+                    (Some(name), false) => format!("{name} (sin Internet)"),
+                }];
+                parts.extend(self.info.volume.map(|v| {
+                    if v.muted {
+                        "Silenciado".to_string()
+                    } else {
+                        format!("Volumen {}%", v.percent)
+                    }
+                }));
+                parts.extend(self.info.battery.map(|b| match b.minutes_left {
+                    _ if b.plugged => format!("Batería {}%, enchufada", b.percent),
+                    Some(m) => format!("Batería {}%, {} h {:02} min", b.percent, m / 60, m % 60),
+                    None => format!("Batería {}%", b.percent),
+                }));
+                parts.join("  ·  ")
+            }
+        }
+    }
+
+    /// The button under the mouse, which is where the highlight goes.
+    fn highlight_target(&self) -> Option<Spot> {
+        let kind = self.hovered?;
+        if let Kind::Tray(index) = kind {
+            let mut cells = self.panel.iter().flat_map(|p| &p.cells);
+            return cells
+                .find(|(i, _)| *i == index)
+                .map(|(_, r)| Spot::new(true, r));
+        }
+        let seg = self.segments.iter().find(|s| s.kind == kind)?;
+        let inset = self.px(3.0);
+        let rect = RECT {
+            left: seg.left,
+            top: inset,
+            right: seg.right,
+            bottom: self.px(BAR_H) - inset,
+        };
+        Some(Spot::new(false, &rect))
+    }
+
+    /// Advances the highlight one frame, and arms or kills its timer as needed.
+    fn step_highlight(&mut self) {
+        let (next, moving) = Highlight::step(self.highlight, self.highlight_target());
+        self.highlight = next;
+        if moving != self.animating {
+            self.animating = moving;
+            unsafe {
+                if moving {
+                    SetTimer(Some(self.hwnd), TIMER_ANIM, ANIM_MS, None);
+                } else {
+                    let _ = KillTimer(Some(self.hwnd), TIMER_ANIM);
+                }
+            }
+        }
+    }
+
+    fn redraw(&mut self) {
+        self.build_segments();
+        self.build_panel();
+        if !self.animating {
+            // When still, it follows the button if it moved or changed width.
+            self.highlight = self
+                .highlight_target()
+                .map(|spot| Highlight { spot, opacity: 1.0 });
+        } else if self.panel.is_none() {
+            self.highlight = self.highlight.filter(|h| !h.spot.in_panel);
+        }
+        self.ensure_surface();
+
+        let bar_h = self.px(BAR_H);
+        let mid = bar_h / 2;
+        let pad = self.px(8.0);
+        let icon = self.px(ICON);
+        let cover_px = self.px(COVER);
+        let (glyph_gap, inset, radius) = (self.px(GLYPH_GAP), self.px(3.0), 6.0 * self.scale);
+        let tip = self
+            .hovered
+            .filter(|_| self.tooltip)
+            .map(|kind| (kind, self.tooltip_text(kind)))
+            .filter(|(_, text)| !text.is_empty());
+        let (tip_gap, tip_h) = (self.px(TIP_GAP) / 2, self.px(TIP_H));
+        let highlight = self.highlight;
+        let Some(text) = &self.text else {
+            return;
+        };
+        let pixmap = &mut self.pixmap;
+
+        pixmap.fill(Color::TRANSPARENT);
+        let width = self.width as f32;
+        if let Some(rect) = Rect::from_ltrb(0.0, 0.0, width, bar_h as f32) {
+            fill_rect(pixmap, rect, bar_color());
+        }
+        if let Some(rect) = Rect::from_ltrb(0.0, bar_h as f32 - 1.0, width, bar_h as f32) {
+            fill_rect(pixmap, rect, Color::from_rgba8(255, 255, 255, 28));
+        }
+
+        if let Some(h) = highlight.filter(|h| !h.spot.in_panel) {
+            h.draw(pixmap, radius);
+        }
+        for seg in &self.segments {
+            // With the panel open the arrow stays marked; what the highlight
+            // already lightens is subtracted so they don't add up.
+            if seg.kind == Kind::Chevron
+                && self.panel.is_some()
+                && let Some(rect) = to_rect(&RECT {
+                    left: seg.left,
+                    top: inset,
+                    right: seg.right,
+                    bottom: bar_h - inset,
+                })
+            {
+                let covered = highlight
+                    .filter(|h| !h.spot.in_panel)
+                    .map_or(0.0, |h| h.coverage(seg.left, seg.right));
+                fill_rounded(pixmap, rect, radius, hover_color(1.0 - covered));
+            }
+            let mut x = seg.left + pad;
+            for glyph in &seg.glyphs {
+                let mut buf = [0; 4];
+                let glyph = glyph.encode_utf8(&mut buf);
+                text.draw(pixmap, Font::Icon, glyph, x, mid, WHITE);
+                x += text.measure(Font::Icon, glyph).0 + glyph_gap;
+            }
+            let mut color = WHITE;
+            if let (Kind::Media, Some(track)) = (seg.kind, &self.track) {
+                if !track.playing {
+                    color = DIMMED;
+                }
+                if let Some(cover) = &track.cover {
+                    let y = mid - cover.height() as i32 / 2;
+                    draw_rounded(pixmap, cover, x, y, radius * 0.6);
+                } else {
+                    let w = text.measure(Font::Icon, NOTE).0;
+                    text.draw(pixmap, Font::Icon, NOTE, x + (cover_px - w) / 2, mid, color);
+                }
+                x += cover_px + pad;
+            }
+            if !seg.text.is_empty() {
+                text.draw(pixmap, Font::Text, &seg.text, x, mid, color);
+            }
+        }
+
+        if let Some(panel) = &self.panel {
+            let r = panel.rect;
+            // 1px border: the inner fill covers the rest.
+            if let Some(rect) = to_rect(&r) {
+                fill_rounded(
+                    pixmap,
+                    rect,
+                    radius * 1.5,
+                    Color::from_rgba8(70, 70, 78, 255),
+                );
+            }
+            if let Some(rect) = to_rect(&RECT {
+                left: r.left + 1,
+                top: r.top + 1,
+                right: r.right - 1,
+                bottom: r.bottom - 1,
+            }) {
+                fill_rounded(
+                    pixmap,
+                    rect,
+                    radius * 1.5,
+                    Color::from_rgba8(32, 32, 38, 255),
+                );
+            }
+            if let Some(h) = highlight.filter(|h| h.spot.in_panel) {
+                h.draw(pixmap, radius);
+            }
+            for (index, cell) in &panel.cells {
+                let x = (cell.left + cell.right - icon) / 2;
+                let y = (cell.top + cell.bottom - icon) / 2;
+                tray::with_icons(|icons| {
+                    let Some(source) = icons.get(*index).and_then(|i| i.icon.as_ref()) else {
+                        return;
+                    };
+                    let k = icon as f32 / source.width() as f32;
+                    pixmap.draw_pixmap(
+                        0,
+                        0,
+                        source.as_ref(),
+                        &PixmapPaint {
+                            quality: FilterQuality::Bicubic,
+                            ..Default::default()
+                        },
+                        Transform::from_row(k, 0.0, 0.0, k, x as f32, y as f32),
+                        None,
+                    );
+                });
+            }
+        }
+
+        if let Some((kind, label)) = tip {
+            // Below the bar or, if open, below the panel: never covers it.
+            let top = self.panel.as_ref().map_or(bar_h, |p| p.rect.bottom) + tip_gap;
+            let center = match kind {
+                Kind::Tray(index) => self
+                    .panel
+                    .iter()
+                    .flat_map(|p| &p.cells)
+                    .find(|(i, _)| *i == index)
+                    .map(|(_, r)| (r.left + r.right) / 2),
+                _ => self
+                    .segments
+                    .iter()
+                    .find(|s| s.kind == kind)
+                    .map(|s| (s.left + s.right) / 2),
+            };
+            if let Some(center) = center {
+                let w = text.measure(Font::Text, &label).0 + pad * 2;
+                let x = (center - w / 2).min(self.width - w - pad).max(pad / 2);
+                if let Some(rect) = Rect::from_xywh(x as f32, top as f32, w as f32, tip_h as f32) {
+                    fill_rounded(pixmap, rect, radius, Color::from_rgba8(32, 32, 38, 255));
+                }
+                text.draw(pixmap, Font::Text, &label, x + pad, top + tip_h / 2, WHITE);
+            }
+        }
+
+        if let Some(area) = self.eq_rect() {
+            self.draw_equalizer(&area);
+        }
+
+        if let Some(dib) = &mut self.dib {
+            dib.blit(&self.pixmap);
+            dib.push_to(self.hwnd, 0, self.top);
+        }
+    }
+
+    /// Rereads the state and repaints only if something visible changed.
+    fn refresh(&mut self) {
+        let info = self.sampler.sample();
+        let tray = tray::tick();
+        if info != self.info || tray {
+            self.info = info;
+            self.redraw();
+        }
+    }
+
+    // --- mouse -------------------------------------------------------------
+
+    fn hit(&self, lparam: LPARAM) -> Option<Kind> {
+        let (x, y) = unpack_point(lparam);
+        if y >= self.px(BAR_H) {
+            return self
+                .panel
+                .iter()
+                .flat_map(|p| &p.cells)
+                .find(|(_, r)| contains(r, x, y))
+                .map(|(index, _)| Kind::Tray(*index));
+        }
+        self.segments
+            .iter()
+            .find(|s| (s.left..s.right).contains(&x))
+            .map(|s| s.kind)
+    }
+
+    fn set_hovered(&mut self, hovered: Option<Kind>) {
+        if hovered == self.hovered {
+            return;
+        }
+        self.hovered = hovered;
+        self.hide_tooltip();
+        if hovered.is_some() {
+            unsafe {
+                SetTimer(
+                    Some(self.hwnd),
+                    TIMER_TOOLTIP,
+                    self.tooltip_delay.max(1),
+                    None,
+                )
+            };
+        }
+        self.step_highlight();
+        self.redraw();
+    }
+
+    fn hide_tooltip(&mut self) {
+        self.tooltip = false;
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), TIMER_TOOLTIP);
+        }
+    }
+
+    fn on_button(&mut self, msg: u32, lparam: LPARAM) {
+        self.hide_tooltip();
+        self.redraw();
+        let in_bar = unpack_point(lparam).1 < self.px(BAR_H);
+        let hit = self.hit(lparam);
+        // The click that closes the menu is pressed on it but may be released
+        // here: without this it would open it again.
+        let power_down = std::mem::replace(
+            &mut self.power_down,
+            hit == Some(Kind::Power) && matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK),
+        );
+        match (hit, msg) {
+            (Some(Kind::Tray(index)), _) => tray::send_mouse(index, msg),
+            (_, WM_RBUTTONUP) if in_bar => unsafe {
+                let _ = PostMessageW(
+                    Some(self.dock),
+                    crate::window::WM_APP_MENU,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            },
+            (Some(Kind::Chevron), WM_LBUTTONUP) => {
+                if self.panel.is_some() {
+                    self.close_panel();
+                } else {
+                    self.open_panel();
+                }
+            }
+            (Some(Kind::Power), WM_LBUTTONUP) if power_down => unsafe {
+                let _ = PostMessageW(
+                    Some(self.dock),
+                    crate::window::WM_APP_POWER,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            },
+            (Some(Kind::Clock), WM_LBUTTONUP) => press_win_and(b'N'),
+            (Some(Kind::Status), WM_LBUTTONUP) => press_win_and(b'A'),
+            (Some(Kind::Media), WM_LBUTTONUP) => media::toggle_play(),
+            (Some(Kind::Status), WM_MBUTTONUP) => {
+                self.sampler.toggle_mute();
+                self.refresh();
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Trims `text` with an ellipsis until `fits` accepts it.
+fn ellipsize(text: &str, fits: impl Fn(&str) -> bool) -> String {
+    if fits(text) {
+        return text.to_string();
+    }
+    let ends: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
+    let cut = |n: usize| format!("{}…", text[..ends[n]].trim_end());
+    let keep = ends.partition_point(|&end| fits(&format!("{}…", text[..end].trim_end())));
+    cut(keep.saturating_sub(1))
+}
+
+/// `(mouse button, Escape)` pressed since the previous call, even if already
+/// released.
+pub fn pressed_since_last_call() -> (bool, bool) {
+    let pressed = |key: VIRTUAL_KEY| unsafe { GetAsyncKeyState(key.0 as i32) != 0 };
+    // No short-circuiting: all of them must be queried to clear their state.
+    let clicked = pressed(VK_LBUTTON) | pressed(VK_RBUTTON) | pressed(VK_MBUTTON);
+    (clicked, pressed(VK_ESCAPE))
+}
+
+/// Win+N opens the calendar and notifications; Win+A, quick settings: the same
+/// panels the taskbar opened.
+fn press_win_and(key: u8) {
+    let input = |vk: VIRTUAL_KEY, flags: KEYBD_EVENT_FLAGS| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                dwFlags: flags,
+                ..Default::default()
+            },
+        },
+    };
+    let key = VIRTUAL_KEY(key as u16);
+    let down = KEYBD_EVENT_FLAGS(0);
+    let inputs = [
+        input(VK_LWIN, down),
+        input(key, down),
+        input(key, KEYEVENTF_KEYUP),
+        input(VK_LWIN, KEYEVENTF_KEYUP),
+    ];
+    unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
+}
+
+// ---------------------------------------------------------------------------
+// WndProc
+// ---------------------------------------------------------------------------
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    unsafe {
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Topbar;
+        if ptr.is_null() {
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+        let bar = &mut *ptr;
+        match msg {
+            WM_MOUSEMOVE => {
+                if !bar.tracking {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    bar.tracking = TrackMouseEvent(&mut tme).is_ok();
+                }
+                let hit = bar.hit(lparam);
+                bar.set_hovered(hit);
+            }
+            WM_MOUSELEAVE => {
+                bar.tracking = false;
+                bar.set_hovered(None);
+            }
+            WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN | WM_RBUTTONUP
+            | WM_MBUTTONDOWN | WM_MBUTTONUP => bar.on_button(msg, lparam),
+            WM_MOUSEWHEEL => {
+                // Unlike the others, it carries screen coordinates.
+                let (x, y) = unpack_point(lparam);
+                let local = LPARAM(pack(x, y - bar.top));
+                if bar.hit(local) == Some(Kind::Status) {
+                    let notches = (wparam.0 >> 16) as u16 as i16 as f32 / 120.0;
+                    bar.sampler.change_volume(notches * VOLUME_STEP);
+                    // The percentage can only be read in the tooltip: show it
+                    // now.
+                    bar.tooltip = true;
+                    bar.info = bar.sampler.sample();
+                    bar.redraw();
+                }
+            }
+            WM_TIMER => match wparam.0 {
+                TIMER_TICK => bar.refresh(),
+                TIMER_PANEL => bar.check_panel(),
+                TIMER_ANIM => {
+                    bar.step_highlight();
+                    bar.redraw();
+                }
+                TIMER_TRAY => {
+                    let _ = KillTimer(Some(hwnd), TIMER_TRAY);
+                    if tray::take_changed() {
+                        bar.redraw();
+                    }
+                }
+                TIMER_TOOLTIP => {
+                    let _ = KillTimer(Some(hwnd), TIMER_TOOLTIP);
+                    bar.tooltip = bar.hovered.is_some();
+                    bar.redraw();
+                }
+                _ => {}
+            },
+            WM_APP_APPBAR => match wparam.0 as u32 {
+                ABN_FULLSCREENAPP => {
+                    bar.fullscreen = lparam.0 != 0;
+                    bar.set_z();
+                    bar.sync_equalizer();
+                }
+                ABN_POSCHANGED => bar.relayout(),
+                _ => {}
+            },
+            WM_APP_MEDIA => {
+                bar.track = media::current();
+                bar.sync_equalizer();
+                bar.redraw();
+            }
+            WM_APP_LEVELS => bar.animate_equalizer(),
+            WM_APP_REREGISTER => {
+                bar.registered = appbar::add(hwnd, ABE_TOP);
+                bar.relayout();
+                tray::start();
+            }
+            WM_DPICHANGED | WM_DISPLAYCHANGE => bar.relayout(),
+            WM_DESTROY => {
+                if bar.registered {
+                    appbar::remove(hwnd);
+                }
+            }
+            WM_NCDESTROY => {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                // SAFETY: it came from `Box::into_raw` in `open`, and with
+                // `GWLP_USERDATA` zeroed nobody else can reach it.
+                drop(Box::from_raw(ptr));
+            }
+            _ => return DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+        LRESULT(0)
+    }
+}
+
+/// The new Explorer knows neither our appbar nor the icons.
+pub fn explorer_restarted() {
+    if is_open() {
+        unsafe {
+            let _ = PostMessageW(Some(BAR.get()), WM_APP_REREGISTER, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ellipsize;
+
+    #[test]
+    fn long_titles_are_cut() {
+        let fits = |s: &str| s.chars().count() <= 6;
+        assert_eq!(ellipsize("Corto", fits), "Corto");
+        assert_eq!(ellipsize("Canción larga", fits), "Canci…");
+        assert_eq!(ellipsize("日本語の歌です!", fits), "日本語の歌…");
+        assert_eq!(ellipsize("Nada", |_| false), "…");
+    }
+}

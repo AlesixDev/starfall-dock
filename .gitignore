@@ -1,0 +1,23 @@
+# Build output
+/target/
+*.pdb
+**/*.rs.bk
+
+# Logs and dumps
+*.log
+*.dmp
+
+# Secrets and local settings
+.env
+.env.*
+!.env.example
+.claude/settings.local.json
+
+# Editors
+.idea/
+.vscode/
+*.swp
+
+# Windows
+Thumbs.db
+Desktop.ini
