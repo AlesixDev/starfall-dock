@@ -27,6 +27,7 @@ use crate::config::{self, Config, Module, TopbarStyle};
 use crate::equalizer::{self, WM_APP_LEVELS};
 use crate::highlight::{ANIM_MS, Highlight, Spot, hover_color};
 use crate::media::{self, Track, WM_APP_MEDIA};
+use crate::player;
 use crate::render::{
     WHITE, bar_color, clear_rect, corner_radius, draw_rounded, fill_rect, fill_rounded,
     stroke_rounded,
@@ -288,6 +289,7 @@ pub fn set_hidden(hidden: bool) {
         bar.hide_tooltip();
         bar.close_panel();
         bar.ghost = None;
+        player::destroy();
     }
     let show = if hidden { SW_HIDE } else { SW_SHOWNOACTIVATE };
     unsafe {
@@ -309,6 +311,7 @@ pub fn window_changed() {
 }
 
 pub fn close() {
+    player::destroy();
     tray::stop();
     media::stop();
     equalizer::stop();
@@ -667,6 +670,7 @@ impl Topbar {
     /// Repaints only the bars: called up to 30 times per second.
     fn animate_equalizer(&mut self) {
         self.levels = equalizer::levels();
+        player::set_levels(self.levels);
         if self.animating || self.frames.is_some() {
             // The next highlight frame repaints everything, bars included.
             return;
@@ -837,6 +841,7 @@ impl Topbar {
         match kind {
             Kind::Item(Module::Clock) => self.info.date.clone(),
             Kind::Item(Module::Power) => "Bloquear, suspender o apagar".to_string(),
+            Kind::Item(Module::Media) if player::is_open() => String::new(),
             Kind::Item(Module::Media) => self.track.as_ref().map_or(String::new(), |t| {
                 let mut parts = vec![t.title.as_str()];
                 parts.extend(Some(t.artist.as_str()).filter(|a| !a.is_empty()));
@@ -1234,7 +1239,19 @@ impl Topbar {
             }
             Module::Start => press_win_and(None),
             Module::Search => press_win_and(Some(b'S')),
-            Module::Media => media::toggle_play(),
+            Module::Media => {
+                let segment = self.segments.iter().find(|s| s.kind == Kind::Item(module));
+                if let Some(s) = segment {
+                    let inset = self.px(3.0);
+                    let anchor = RECT {
+                        left: s.left,
+                        top: self.top + self.gap() + inset,
+                        right: s.right,
+                        bottom: self.top + self.bar_bottom() - inset,
+                    };
+                    player::toggle(anchor, (self.scale * 96.0).round() as u32);
+                }
+            }
             Module::Previous => media::previous(),
             Module::Next => media::next(),
             Module::Desktop => crate::shell::toggle_desktop(),
@@ -1283,6 +1300,7 @@ impl Topbar {
                 );
             },
             (Some(Kind::Item(module)), WM_LBUTTONUP) => self.on_click(module),
+            (Some(Kind::Item(Module::Media)), WM_MBUTTONUP) => media::toggle_play(),
             (Some(Kind::Item(Module::Status | Module::Volume)), WM_MBUTTONUP) => {
                 self.sampler.toggle_mute();
                 self.refresh();
@@ -1417,6 +1435,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             WM_APP_APPBAR => match wparam.0 as u32 {
                 ABN_FULLSCREENAPP => {
                     bar.fullscreen = lparam.0 != 0;
+                    if bar.fullscreen {
+                        player::destroy();
+                    }
                     bar.set_z();
                     bar.sync_backdrop();
                     bar.sync_equalizer();
@@ -1426,6 +1447,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             },
             WM_APP_MEDIA => {
                 bar.track = media::current();
+                player::update(bar.track.as_ref());
                 bar.sync_equalizer();
                 bar.redraw();
             }

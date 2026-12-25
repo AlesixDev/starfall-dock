@@ -43,7 +43,8 @@
 | **App icon** | Click | Opens the app, brings it to the front, or minimizes it. With several windows, moves on to the next |
 | | Right click | Lists its windows, opens another, runs it as administrator, shows its file or closes it |
 | | Drag something over it | Brings the app to the front so you can drop it there |
-| **Song** | Click | Play or pause |
+| **Song** | Click | Open the song card: cover, progress and controls |
+| | Middle click | Play or pause |
 | **System status** | Click | Opens quick settings |
 | | Scroll | Changes the volume |
 | | Middle click | Mutes |
@@ -114,7 +115,7 @@ Click the dock icon in the tray, or choose **Ajustes…** in the dock menu, to c
 | `dock_color`, `topbar_color` | `"#18181c"` | Background colors |
 | `text_color` | `"#ebebf0"` | Text and icons of the top bar |
 | `borders` | `true` | Thin line around the bars |
-| `animations` | `true` | Menus and panels open and close smoothly. Also off when Windows has its animations off |
+| `animations` | `true` | Menus, panels and the song card open and close smoothly. Also off when Windows has its animations off |
 | `tooltip_delay_ms` | `500` | Delay before a tooltip appears, up to 5000 |
 
 ## <img src=".github/icons/life-buoy.svg" width="20" height="20" alt="" /> Troubleshooting

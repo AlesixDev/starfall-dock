@@ -431,6 +431,38 @@ pub fn draw_rounded(pixmap: &mut Pixmap, image: &Pixmap, x: i32, y: i32, radius:
     }
 }
 
+/// Image cut to a rounded rect. `place` says where it goes and at what size.
+pub fn draw_image(
+    pixmap: &mut Pixmap,
+    image: &Pixmap,
+    rect: Rect,
+    radius: f32,
+    place: Transform,
+    opacity: f32,
+) {
+    let Some(path) = rounded_path(rect, radius) else {
+        return;
+    };
+    let quality = if place.is_translate() {
+        FilterQuality::Nearest
+    } else {
+        FilterQuality::Bilinear
+    };
+    let paint = Paint {
+        shader: tiny_skia::Pattern::new(
+            image.as_ref(),
+            tiny_skia::SpreadMode::Pad,
+            quality,
+            opacity,
+            place,
+        ),
+        anti_alias: true,
+        ..Default::default()
+    };
+    let whole = Transform::identity();
+    pixmap.fill_path(&path, &paint, FillRule::Winding, whole, None);
+}
+
 /// Thin stroke along the rounded outline.
 pub fn stroke_rounded(pixmap: &mut Pixmap, rect: Rect, radius: f32, color: Color, scale: f32) {
     if let Some(path) = rounded_path(rect, radius) {

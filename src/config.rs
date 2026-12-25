@@ -193,7 +193,7 @@ pub struct Config {
     pub text_color: String,
     /// Thin line around the bars.
     pub borders: bool,
-    /// Menus and panels open and close smoothly.
+    /// Menus, panels and the song card open and close smoothly.
     pub animations: bool,
 }
 

@@ -14,6 +14,7 @@ mod highlight;
 mod icons;
 mod media;
 mod menu;
+mod player;
 mod power;
 mod render;
 mod settings;
