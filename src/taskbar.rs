@@ -665,6 +665,18 @@ impl Watch {
         watch
     }
 
+    /// Watches nothing: another dock does it.
+    pub fn none() -> Watch {
+        Watch {
+            folder: None,
+            config: None,
+            reg_key: None,
+            reg_event: None,
+            handles: Vec::new(),
+            kinds: Vec::new(),
+        }
+    }
+
     fn rebuild(&mut self) {
         self.handles.clear();
         self.kinds.clear();

@@ -57,6 +57,11 @@ static BACKGROUNDS: &[&str] = &[
 static INKS: &[&str] = &[
     "#ebebf0", "#ffffff", "#9fc5ff", "#c9b0ff", "#9be8c0", "#ffb3ba", "#ffd9a0", "#18181c",
 ];
+static MONITORS: &[(&str, &str)] = &[
+    ("Principal", "primary"),
+    ("Secundaria", "secondary"),
+    ("Todas", "all"),
+];
 static ZONE_NAMES: [&str; ZONES.len() + 1] = ["Izquierda", "Centro", "Derecha", "Sin usar"];
 
 enum Row {
@@ -341,6 +346,16 @@ static TABS: [(&str, &[Row]); 5] = [
     (
         "General",
         &[
+            Row::Choice {
+                label: "Pantalla del dock",
+                key: "dock_monitor",
+                options: MONITORS,
+            },
+            Row::Choice {
+                label: "Pantalla de la barra",
+                key: "topbar_monitor",
+                options: MONITORS,
+            },
             Row::Toggle {
                 label: "Ocultar la barra de tareas",
                 key: "hide_taskbar",
@@ -475,10 +490,10 @@ pub fn open(dock: HWND) {
         }
         return;
     }
-    let Some(mut settings) = Settings::new(dock) else {
+    let screen = crate::appbar::monitor_at_cursor();
+    let Some(mut settings) = Settings::new(dock, &screen) else {
         return;
     };
-    let screen = crate::appbar::monitor_rect();
     unsafe {
         let class = w!("StarfallSettingsWindow");
         let wc = WNDCLASSW {
@@ -597,8 +612,8 @@ fn row_rects(rows: &[Row], scale: f32, width: i32) -> Vec<RECT> {
 }
 
 impl Settings {
-    fn new(dock: HWND) -> Option<Settings> {
-        let dpi = crate::window::window_dpi(dock);
+    fn new(dock: HWND, screen: &RECT) -> Option<Settings> {
+        let dpi = crate::appbar::dpi_of(screen);
         let scale = dpi as f32 / 96.0;
         let px = |logical: f32| (logical * scale).round() as i32;
         let width = px(WIDTH);

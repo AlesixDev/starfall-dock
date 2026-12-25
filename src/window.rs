@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::sync::OnceLock;
 
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
@@ -8,8 +9,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::{
-    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForSystem, GetDpiForWindow,
-    SetProcessDpiAwarenessContext,
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
@@ -21,10 +21,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowLongPtrW, HSHELL_HIGHBIT, HSHELL_WINDOWACTIVATED, HSHELL_WINDOWCREATED,
     HSHELL_WINDOWDESTROYED, HWND_BOTTOM, HWND_TOPMOST, IDC_ARROW, IsIconic, IsWindowVisible,
     KillTimer, LoadCursorW, PostQuitMessage, RegisterClassW, RegisterShellHookWindow,
-    RegisterWindowMessageW, SPI_GETWORKAREA, SPI_SETWORKAREA, SW_HIDE, SW_SHOWNOACTIVATE,
-    SWP_NOACTIVATE, SWP_NOZORDER, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    SystemParametersInfoW, ULW_ALPHA, UPDATELAYEREDWINDOWINFO, UpdateLayeredWindow,
-    UpdateLayeredWindowIndirect, WM_APP, WM_CAPTURECHANGED, WM_COMMAND, WM_DESTROY, WM_DPICHANGED,
+    RegisterWindowMessageW, SPI_SETWORKAREA, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
+    SWP_NOZORDER, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, ULW_ALPHA,
+    UPDATELAYEREDWINDOWINFO, UpdateLayeredWindow, UpdateLayeredWindowIndirect, WM_APP,
+    WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
     WM_ENDSESSION, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCREATE, WM_NCDESTROY,
     WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WM_WINDOWPOSCHANGED, WNDCLASSW, WS_EX_LAYERED,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WindowFromPoint,
@@ -51,6 +51,7 @@ const TIMER_PROCS: usize = 4;
 const TIMER_WINDOWS: usize = 5;
 const TIMER_DRAG: usize = 6;
 const TIMER_CONFIG: usize = 7;
+const TIMER_SCREENS: usize = 8;
 
 /// ~60fps. `SetTimer` has a minimum of ~10ms and is not deterministic under
 /// load, so there is no point in aiming higher.
@@ -67,6 +68,9 @@ const WINDOWS_DEBOUNCE_MS: u32 = 100;
 
 /// Editors save in several steps: wait until they finish.
 const CONFIG_DEBOUNCE_MS: u32 = 150;
+
+/// Connecting a monitor moves windows around for a while.
+const SCREENS_DEBOUNCE_MS: u32 = 400;
 
 const CLASS_NAME: &str = "StarfallDockWindow";
 
@@ -278,35 +282,6 @@ pub fn window_dpi(hwnd: HWND) -> u32 {
     if dpi == 0 { 96 } else { dpi }
 }
 
-pub fn system_dpi() -> u32 {
-    let dpi = unsafe { GetDpiForSystem() };
-    if dpi == 0 { 96 } else { dpi }
-}
-
-/// Work area of the primary monitor. `SPI_GETWORKAREA` returns exactly that,
-/// without having to enumerate monitors.
-pub fn work_area() -> RECT {
-    let mut rect = RECT::default();
-    unsafe {
-        if SystemParametersInfoW(
-            SPI_GETWORKAREA,
-            0,
-            Some((&raw mut rect).cast()),
-            Default::default(),
-        )
-        .is_err()
-        {
-            return RECT {
-                left: 0,
-                top: 0,
-                right: 1920,
-                bottom: 1080,
-            };
-        }
-    }
-    rect
-}
-
 /// Should the dock reserve space from the shell? Not with `autohide` on: it is
 /// hidden most of the time, and permanently taking a strip from other windows
 /// for something invisible would be the opposite of what was asked.
@@ -337,8 +312,8 @@ pub fn compute_dock_rect(state: &mut AppState) -> (i32, i32, i32, i32) {
         Some(reserved) => reserved,
         // With the taskbar hidden the usable edge is the screen's; the work
         // area may still include a reservation of ours that was just released.
-        None if crate::winbar::is_hidden() => crate::appbar::monitor_rect(),
-        None => work_area(),
+        None if crate::winbar::is_hidden() => state.monitor,
+        None => crate::appbar::work_area(&state.monitor),
     };
     let area_w = (area.right - area.left).max(1);
 
@@ -363,9 +338,8 @@ pub fn create_window(state: *mut AppState) -> Option<HWND> {
             lpszClassName: PCWSTR(class.as_ptr()),
             ..Default::default()
         };
-        if RegisterClassW(&wc) == 0 {
-            return None;
-        }
+        // Fails from the second dock on: the class already exists.
+        RegisterClassW(&wc);
 
         let (x, y, w, h) = compute_dock_rect(&mut *state);
         (*state).win_x = x;
@@ -447,39 +421,49 @@ fn sync_backdrop(state: &mut AppState) {
     let effect = state.config.dock_effect;
     state.backdrop.update(
         state.hwnd,
+        &state.monitor,
         effect,
         bar.as_slice(),
         state.config.dock_radius > 0,
     );
 }
 
-/// Hides the dock and the topbar while a game is the active window. Fullscreen
-/// ones are announced by the shell, but not those in a window.
-fn sync_game(state: &mut AppState) {
-    let window = unsafe { GetForegroundWindow() };
-    // There is none for a moment when switching windows.
-    if window.is_invalid() {
-        return;
+/// The game being played on the monitor of `bar`, if any. `current` is the one
+/// there was.
+fn game_on(bar: HWND, current: Option<HWND>, foreground: HWND, config: &Config) -> Option<HWND> {
+    if !config.hide_in_games {
+        return None;
     }
     let here = |window: HWND| unsafe {
         MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST)
-            == MonitorFromWindow(state.hwnd, MONITOR_DEFAULTTONEAREST)
+            == MonitorFromWindow(bar, MONITOR_DEFAULTTONEAREST)
     };
-    let is_game = |window: HWND| {
-        crate::apps::window_exe(window)
-            .is_some_and(|exe| crate::games::is_game(&exe, &state.config))
-    };
-    let window = if here(window) {
-        Some(window)
+    let window = if here(foreground) {
+        foreground
     } else {
         // Using another monitor does not take the game off this one.
-        state.game.filter(|&game| {
+        current.filter(|&game| {
             here(game) && unsafe { IsWindowVisible(game).as_bool() && !IsIconic(game).as_bool() }
-        })
+        })?
     };
-    let game = window.filter(|&w| state.config.hide_in_games && is_game(w));
+    let exe = crate::apps::window_exe(window)?;
+    crate::games::is_game(&exe, config).then_some(window)
+}
+
+/// Hides the dock and the topbar while a game is the active window. Fullscreen
+/// ones are announced by the shell, but not those in a window.
+fn sync_game(state: &mut AppState) {
+    let foreground = unsafe { GetForegroundWindow() };
+    // There is none for a moment when switching windows.
+    if foreground.is_invalid() {
+        return;
+    }
+    if state.main.is_invalid() {
+        let config = &state.config;
+        crate::topbar::sync_games(|bar, current| game_on(bar, current, foreground, config));
+    }
+    let game = game_on(state.hwnd, state.game, foreground, &state.config);
     let in_game = game.is_some();
-    crate::topbar::set_hidden(in_game);
     if std::mem::replace(&mut state.game, game).is_some() == in_game {
         return;
     }
@@ -658,6 +642,83 @@ fn set_autohide(state: &mut AppState, on: bool) {
     present(state);
 }
 
+// ---------------------------------------------------------------------------
+// Several monitors
+// ---------------------------------------------------------------------------
+
+thread_local! {
+    /// The docks that are not the main one.
+    static EXTRAS: RefCell<Vec<HWND>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Runs `f` with each extra dock. The caller may hold the main one, which is
+/// never among them.
+fn each_extra(mut f: impl FnMut(&mut AppState)) {
+    for hwnd in EXTRAS.with_borrow(Vec::clone) {
+        // SAFETY: called from the main dock or from the message loop.
+        if let Some(extra) = unsafe { state_of(hwnd) } {
+            f(extra);
+        }
+    }
+}
+
+/// The dock that owns the config.
+fn main_dock(state: &AppState) -> HWND {
+    if state.main.is_invalid() {
+        state.hwnd
+    } else {
+        state.main
+    }
+}
+
+fn close_extras() {
+    for hwnd in EXTRAS.take() {
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+}
+
+/// Puts a dock and a topbar on each of the monitors the config asks for.
+pub fn sync_screens(state: &mut AppState) {
+    let mut monitors = crate::appbar::pick(&state.config.dock_monitor).into_iter();
+    let own = monitors.next().unwrap_or(state.monitor);
+    let others: Vec<RECT> = monitors.collect();
+    let mut current = Vec::new();
+    each_extra(|extra| current.push(extra.monitor));
+    if current != others {
+        close_extras();
+    }
+    if state.monitor != own {
+        state.monitor = own;
+        state.dpi = crate::appbar::dpi_of(&own);
+        // The strip of the previous monitor is released.
+        crate::appbar::unregister(state);
+        crate::appbar::register(state);
+        relayout_window(state);
+        state.dirty = true;
+        present(state);
+    }
+    if current != others {
+        for monitor in others {
+            let extra = AppState::open_extra(state.hwnd, state.config.clone(), monitor);
+            EXTRAS.with_borrow_mut(|extras| extras.extend(extra));
+        }
+    }
+    crate::topbar::apply(state.hwnd, &state.config);
+}
+
+/// The pinned apps changed.
+pub fn reload_pins(state: &mut AppState) {
+    let reload = |state: &mut AppState| {
+        crate::taskbar::reload(state);
+        relayout_window(state);
+        present(state);
+    };
+    reload(state);
+    each_extra(reload);
+}
+
 /// State of the dock window; `None` before it exists and after it is destroyed.
 ///
 /// # Safety
@@ -679,17 +740,21 @@ pub fn change_config(dock: HWND, next: Config) {
     }
 }
 
-/// Keeps the dock in view, or lets it hide again.
+/// Keeps the docks in view, or lets them hide again.
 pub fn set_pinned(dock: HWND, pinned: bool) {
-    // SAFETY: called when the settings open and close.
-    if let Some(state) = unsafe { state_of(dock) } {
+    let pin = |state: &mut AppState| {
         state.pinned = pinned;
         if pinned {
             cancel_hide(state);
         } else {
             start_hide_delay(state);
         }
+    };
+    // SAFETY: called when the settings open and close.
+    if let Some(state) = unsafe { state_of(dock) } {
+        pin(state);
     }
+    each_extra(pin);
 }
 
 /// Something changed in the config folder.
@@ -697,7 +762,8 @@ pub fn config_changed(state: &AppState) {
     unsafe { SetTimer(Some(state.hwnd), TIMER_CONFIG, CONFIG_DEBOUNCE_MS, None) };
 }
 
-/// Applies an edited config without restarting.
+/// Applies an edited config without restarting. Only for the main dock, which
+/// passes it on to the others.
 fn apply_config(state: &mut AppState, next: Config) {
     if next == state.config {
         return;
@@ -705,6 +771,27 @@ fn apply_config(state: &mut AppState, next: Config) {
     crate::util::dbg_log!("config: {next:?}");
     crate::anim::set_enabled(next.animations);
     crate::settings::refresh();
+    if next.hide_taskbar != state.config.hide_taskbar {
+        if next.hide_taskbar {
+            crate::winbar::hide();
+        } else {
+            crate::winbar::restore();
+        }
+    }
+    let moved = (&next.dock_monitor, &next.topbar_monitor)
+        != (&state.config.dock_monitor, &state.config.topbar_monitor);
+    if moved {
+        // Later: this may come from the menu of one of the docks to close.
+        unsafe { SetTimer(Some(state.hwnd), TIMER_SCREENS, 10, None) };
+    } else {
+        crate::topbar::apply(state.hwnd, &next);
+    }
+    each_extra(|extra| apply_looks(extra, next.clone()));
+    apply_looks(state, next);
+}
+
+/// The part of `apply_config` that each dock does on its own.
+fn apply_looks(state: &mut AppState, next: Config) {
     let geometry = |c: &Config| {
         let sizes = [c.icon_size, c.dock_gap, c.dock_zoom, c.dock_margin];
         let windows = [c.autohide, c.reserve_space, c.hide_taskbar, c.show_topbar];
@@ -719,7 +806,6 @@ fn apply_config(state: &mut AppState, next: Config) {
     if only_looks {
         // Dragging the slider: no need to negotiate the space again.
         state.config = next;
-        crate::topbar::configure(&state.config);
         state.dirty = true;
         present(state);
         return;
@@ -737,20 +823,6 @@ fn apply_config(state: &mut AppState, next: Config) {
         // Registering again releases the reserved strip.
         crate::appbar::unregister(state);
         crate::appbar::register(state);
-    }
-    if state.config.hide_taskbar != old.hide_taskbar {
-        if state.config.hide_taskbar {
-            crate::winbar::hide();
-        } else {
-            crate::winbar::restore();
-        }
-    }
-    if !state.config.show_topbar {
-        crate::topbar::close();
-    } else if crate::topbar::is_open() {
-        crate::topbar::configure(&state.config);
-    } else {
-        crate::topbar::open(state.hwnd, &state.config);
     }
     if (state.config.show_trash, state.config.show_desktop) != (old.show_trash, old.show_desktop)
         || state.config.dock_order != old.dock_order
@@ -815,7 +887,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         let state = &mut *ptr;
 
+        let is_main = state.main.is_invalid();
+
         if msg == taskbar_created_msg() {
+            // The main dock takes care of all of them.
+            if !is_main {
+                return LRESULT(0);
+            }
             // It may be the one `tray` broadcasts, with the same Explorer as
             // before.
             if !crate::winbar::explorer_changed() {
@@ -830,10 +908,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             if crate::winbar::is_hidden() {
                 crate::winbar::hide();
             }
-            state.appbar_registered = false;
-            crate::appbar::register(state);
-            relayout_window(state);
-            present(state);
+            let register = |state: &mut AppState| {
+                state.appbar_registered = false;
+                crate::appbar::register(state);
+                relayout_window(state);
+                present(state);
+            };
+            register(state);
+            each_extra(register);
             return LRESULT(0);
         }
 
@@ -844,7 +926,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 HSHELL_WINDOWCREATED | HSHELL_WINDOWDESTROYED | HSHELL_WINDOWACTIVATED
             ) {
                 SetTimer(Some(hwnd), TIMER_WINDOWS, WINDOWS_DEBOUNCE_MS, None);
-                crate::topbar::window_changed();
+                if is_main {
+                    crate::topbar::window_changed();
+                }
             }
             return LRESULT(0);
         }
@@ -941,8 +1025,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             WM_COMMAND => {
                 if (wparam.0 & 0xFFFF) == crate::shell::MENU_EXIT {
-                    let _ = DestroyWindow(hwnd);
+                    let _ = DestroyWindow(main_dock(state));
                 }
+                LRESULT(0)
+            }
+            // Whoever asks may have found any of the docks.
+            WM_CLOSE => {
+                let _ = DestroyWindow(main_dock(state));
                 LRESULT(0)
             }
             WM_APP_APPBAR => {
@@ -975,7 +1064,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 present(state);
                 LRESULT(0)
             }
+            WM_DISPLAYCHANGE => {
+                if is_main {
+                    SetTimer(Some(hwnd), TIMER_SCREENS, SCREENS_DEBOUNCE_MS, None);
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_DESTROY if !is_main => {
+                crate::drag::unregister(hwnd);
+                crate::appbar::unregister(state);
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
             WM_DESTROY => {
+                close_extras();
                 // `ABM_REMOVE` while the window still exists. If the shell does
                 // not get this, it leaves the work area shrunk until Explorer
                 // restarts: a dead strip on the screen.
@@ -987,7 +1088,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             WM_NCDESTROY => {
-                crate::shell::remove_tray_icon(hwnd);
                 let _ = DeregisterShellHookWindow(hwnd);
                 let _ = KillTimer(Some(hwnd), TIMER_PROCS);
                 let _ = KillTimer(Some(hwnd), TIMER_WINDOWS);
@@ -996,8 +1096,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 let _ = KillTimer(Some(hwnd), TIMER_AUTOHIDE);
                 let _ = KillTimer(Some(hwnd), TIMER_DRAG);
                 let _ = KillTimer(Some(hwnd), TIMER_CONFIG);
+                let _ = KillTimer(Some(hwnd), TIMER_SCREENS);
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                PostQuitMessage(0);
+                if is_main {
+                    crate::shell::remove_tray_icon(hwnd);
+                    PostQuitMessage(0);
+                } else {
+                    // SAFETY: it came from `Box::into_raw` in `open_extra`, and
+                    // with `GWLP_USERDATA` zeroed nobody else can reach it.
+                    drop(Box::from_raw(ptr));
+                }
                 LRESULT(0)
             }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -1014,25 +1122,26 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 unsafe fn run_menu(ptr: *mut AppState) {
     unsafe {
         let hwnd = (*ptr).hwnd;
+        let main = main_dock(&*ptr);
         let autohide = (*ptr).config.autohide;
+        let set = |key: &str, field: fn(&mut Config) -> &mut bool, on: bool| {
+            if let Some(mut next) = config(main) {
+                *field(&mut next) = on;
+                change_config(main, next);
+                crate::config::save(key, on);
+            }
+        };
         match hold_open(ptr, || crate::shell::show_dock_menu(hwnd, autohide)) {
             Some(crate::shell::MENU_TOGGLE_AUTOHIDE) => {
-                set_autohide(&mut *ptr, !autohide);
-                crate::config::save("autohide", !autohide);
+                set("autohide", |c| &mut c.autohide, !autohide);
             }
             Some(crate::shell::MENU_EXIT) => {
-                let _ = DestroyWindow(hwnd);
+                let _ = DestroyWindow(main);
             }
-            Some(crate::shell::MENU_SETTINGS) => crate::settings::open(hwnd),
+            Some(crate::shell::MENU_SETTINGS) => crate::settings::open(main),
             Some(crate::shell::MENU_TOGGLE_TOPBAR) => {
                 let show = !crate::topbar::is_open();
-                if show {
-                    crate::topbar::open(hwnd, &(*ptr).config);
-                } else {
-                    crate::topbar::close();
-                }
-                (*ptr).config.show_topbar = show;
-                crate::config::save("show_topbar", show);
+                set("show_topbar", |c| &mut c.show_topbar, show);
             }
             Some(crate::shell::MENU_TOGGLE_AUTOSTART) => {
                 let enable = !crate::autostart::is_enabled();
@@ -1042,16 +1151,7 @@ unsafe fn run_menu(ptr: *mut AppState) {
             }
             Some(crate::shell::MENU_TOGGLE_TASKBAR) => {
                 let hide = !crate::winbar::is_hidden();
-                if hide {
-                    crate::winbar::hide();
-                } else {
-                    crate::winbar::restore();
-                }
-                let state = &mut *ptr;
-                state.config.hide_taskbar = hide;
-                crate::config::save("hide_taskbar", hide);
-                relayout_window(state);
-                present(state);
+                set("hide_taskbar", |c| &mut c.hide_taskbar, hide);
             }
             _ => {}
         }
@@ -1079,7 +1179,7 @@ unsafe fn run_item_menu(ptr: *mut AppState, index: usize) {
     const FIRST_WINDOW: usize = 100;
 
     // Copies: the list may change while the menu is open.
-    let (hwnd, source, name, windows, anchor) = {
+    let (hwnd, main, source, name, windows, anchor) = {
         // SAFETY: guaranteed by the caller, and the borrow ends here.
         let state = unsafe { &*ptr };
         let item = &state.items[index];
@@ -1090,6 +1190,7 @@ unsafe fn run_item_menu(ptr: *mut AppState, index: usize) {
         };
         (
             state.hwnd,
+            main_dock(state),
             item.source.clone(),
             item.display_name.clone(),
             item.windows.clone(),
@@ -1161,13 +1262,13 @@ unsafe fn run_item_menu(ptr: *mut AppState, index: usize) {
             windows.iter().copied().for_each(crate::apps::close);
         }
         Some(GAME) => {
-            if let (Some((is_game, exe)), Some(mut config)) = (game, config(hwnd)) {
+            if let (Some((is_game, exe)), Some(mut config)) = (game, config(main)) {
                 crate::games::mark(&exe, !is_game, &mut config);
                 for (key, list) in [("games", &config.games), ("not_games", &config.not_games)] {
                     let names: toml_edit::Value = list.iter().map(String::as_str).collect();
                     crate::config::save(key, names);
                 }
-                change_config(hwnd, config);
+                change_config(main, config);
             }
         }
         Some(EMPTY_TRASH) => crate::shell::empty_recycle_bin(hwnd),
@@ -1298,14 +1399,14 @@ fn move_item(state: &mut AppState, x: f32) -> bool {
     true
 }
 
-fn save_order(state: &mut AppState) {
+fn save_order(state: &AppState) {
     let order: Vec<String> = (0..state.items.len())
         .filter(|&i| is_movable(state, i))
         .map(|i| crate::taskbar::order_id(&state.items[i]))
         .collect();
     let order = crate::taskbar::merge_order(&state.config.dock_order, order);
     let value: toml_edit::Value = order.iter().map(String::as_str).collect();
-    state.config.dock_order = order;
+    // The change in the file brings it to every dock.
     crate::config::save("dock_order", value);
 }
 
@@ -1386,6 +1487,12 @@ fn on_left_click(state: &mut AppState, lparam: LPARAM) {
     present(state);
 }
 
+fn any_menu(state: &AppState) -> bool {
+    let mut open = state.menu_open;
+    each_extra(|extra| open |= extra.menu_open);
+    open
+}
+
 fn on_timer(state: &mut AppState, id: usize) {
     match id {
         TIMER_ANIM => {
@@ -1437,7 +1544,7 @@ fn on_timer(state: &mut AppState, id: usize) {
         }
         TIMER_CONFIG => {
             // It stays armed and tries again once the menu closes.
-            if state.menu_open {
+            if any_menu(state) {
                 return;
             }
             unsafe {
@@ -1446,6 +1553,16 @@ fn on_timer(state: &mut AppState, id: usize) {
             if let Some(config) = crate::config::read() {
                 apply_config(state, config);
             }
+        }
+        TIMER_SCREENS => {
+            // Closing the dock that shows the menu would pull it from under it.
+            if any_menu(state) {
+                return;
+            }
+            unsafe {
+                let _ = KillTimer(Some(state.hwnd), TIMER_SCREENS);
+            }
+            sync_screens(state);
         }
         TIMER_PROCS | TIMER_WINDOWS => {
             if id == TIMER_WINDOWS {

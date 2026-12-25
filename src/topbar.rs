@@ -1,4 +1,4 @@
-use std::cell::Cell;
+use std::cell::RefCell;
 
 use tiny_skia::{Color, FilterQuality, Pixmap, PixmapPaint, Rect, Transform};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -75,7 +75,10 @@ const NOTE: &str = "\u{E8D6}";
 const VOLUME_STEP: f32 = 0.02;
 
 thread_local! {
-    static BAR: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
+    /// One per monitor. The first one gets what is meant for all of them.
+    static BARS: RefCell<Vec<HWND>> = const { RefCell::new(Vec::new()) };
+    /// Those that are showing a song that plays.
+    static PLAYING: RefCell<Vec<HWND>> = const { RefCell::new(Vec::new()) };
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -112,6 +115,7 @@ fn to_rect(r: &RECT) -> Option<Rect> {
 
 struct Topbar {
     hwnd: HWND,
+    monitor: RECT,
     /// Dock window, which owns the app menu.
     dock: HWND,
     config: Config,
@@ -148,8 +152,8 @@ struct Topbar {
     tooltip: bool,
     tracking: bool,
     fullscreen: bool,
-    /// A game is the active window.
-    hidden: bool,
+    /// Game being played on this monitor: the bar is not shown.
+    game: Option<HWND>,
     registered: bool,
     /// `ABM_SETPOS` may send us back an `ABN_POSCHANGED`.
     laying_out: bool,
@@ -159,14 +163,54 @@ struct Topbar {
 // Lifecycle
 // ---------------------------------------------------------------------------
 
-pub fn is_open() -> bool {
-    !BAR.get().is_invalid()
+fn lead() -> HWND {
+    BARS.with_borrow(|bars| bars.first().copied().unwrap_or_default())
 }
 
-pub fn open(dock: HWND, config: &Config) {
-    if is_open() {
+fn each(mut f: impl FnMut(&mut Topbar)) {
+    // A copy: `f` may end up here again.
+    for hwnd in BARS.with_borrow(Vec::clone) {
+        let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut Topbar;
+        // SAFETY: same thread and same pointer the `WndProc` uses; it is null
+        // when the window is gone.
+        if let Some(bar) = unsafe { ptr.as_mut() } {
+            f(bar);
+        }
+    }
+}
+
+pub fn is_open() -> bool {
+    !lead().is_invalid()
+}
+
+/// Opens, moves, closes or updates the bars, so that they match the config.
+pub fn apply(dock: HWND, config: &Config) {
+    if !config.show_topbar {
+        if is_open() {
+            close();
+        }
         return;
     }
+    let monitors = appbar::pick(&config.topbar_monitor);
+    let mut current = Vec::new();
+    each(|bar| current.push(bar.monitor));
+    if current == monitors {
+        each(|bar| bar.configure(config));
+        return;
+    }
+    if is_open() {
+        close();
+    }
+    for monitor in monitors {
+        open(dock, config, monitor);
+    }
+    if is_open() {
+        media::start(lead());
+        tray::start();
+    }
+}
+
+fn open(dock: HWND, config: &Config, monitor: RECT) {
     let Some(pixmap) = Pixmap::new(1, 1) else {
         return;
     };
@@ -188,8 +232,8 @@ pub fn open(dock: HWND, config: &Config) {
             PCWSTR(class.as_ptr()),
             PCWSTR(title.as_ptr()),
             WS_POPUP,
-            0,
-            0,
+            monitor.left,
+            monitor.top,
             1,
             1,
             None,
@@ -202,6 +246,7 @@ pub fn open(dock: HWND, config: &Config) {
 
         let mut bar = Box::new(Topbar {
             hwnd,
+            monitor,
             dock,
             config: config.clone(),
             backdrop: Backdrop::default(),
@@ -229,95 +274,46 @@ pub fn open(dock: HWND, config: &Config) {
             tooltip: false,
             tracking: false,
             fullscreen: false,
-            hidden: false,
+            game: None,
             registered: appbar::add(hwnd, ABE_TOP),
             laying_out: false,
         });
         bar.info = bar.sampler.sample(config);
         bar.relayout();
         bar.sync_equalizer();
-        BAR.set(hwnd);
+        BARS.with_borrow_mut(|bars| bars.push(hwnd));
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(bar) as isize);
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         SetTimer(Some(hwnd), TIMER_TICK, TICK_MS, None);
-        media::start(hwnd);
-    }
-    tray::start();
-}
-
-/// Applies the settings that can change while it is open.
-pub fn configure(config: &Config) {
-    let ptr = unsafe { GetWindowLongPtrW(BAR.get(), GWLP_USERDATA) } as *mut Topbar;
-    // SAFETY: same thread and same pointer the `WndProc` uses; it is null when
-    // the topbar is closed.
-    if let Some(bar) = unsafe { ptr.as_mut() } {
-        let old = std::mem::replace(&mut bar.config, config.clone());
-        bar.info = bar.sampler.sample(config);
-        bar.sync_equalizer();
-        if old.topbar_text_size != config.topbar_text_size {
-            bar.text = None;
-        }
-        let size = |c: &Config| {
-            (
-                c.topbar_height,
-                c.topbar_gap,
-                c.topbar_text_size,
-                c.topbar_style,
-            )
-        };
-        if size(&old) != size(config) {
-            bar.relayout();
-        } else {
-            bar.redraw();
-        }
     }
 }
 
-/// Takes the bar off the screen without closing it: the space it reserves stays,
-/// so that no window changes size when entering or leaving a game.
-pub fn set_hidden(hidden: bool) {
-    let ptr = unsafe { GetWindowLongPtrW(BAR.get(), GWLP_USERDATA) } as *mut Topbar;
-    // SAFETY: same as in `configure`.
-    let Some(bar) = (unsafe { ptr.as_mut() }) else {
-        return;
-    };
-    if bar.hidden == hidden {
-        return;
-    }
-    bar.hidden = hidden;
-    if hidden {
-        bar.hide_tooltip();
-        bar.close_panel();
-        bar.ghost = None;
-        player::destroy();
-        bar.redraw();
-    }
-    let show = if hidden { SW_HIDE } else { SW_SHOWNOACTIVATE };
-    unsafe {
-        let _ = ShowWindow(bar.hwnd, show);
-    }
-    bar.sync_backdrop();
-    bar.sync_equalizer();
+/// Takes the bars off the screen without closing them: the space they reserve
+/// stays, so that no window changes size when entering or leaving a game.
+/// `game_on` gets a bar and the game it had.
+pub fn sync_games(game_on: impl Fn(HWND, Option<HWND>) -> Option<HWND>) {
+    each(|bar| {
+        let game = game_on(bar.hwnd, bar.game);
+        bar.set_game(game);
+    });
 }
 
 /// The card is gone: the song goes back to its place.
-pub fn song_back() {
-    let ptr = unsafe { GetWindowLongPtrW(BAR.get(), GWLP_USERDATA) } as *mut Topbar;
-    // SAFETY: same as in `configure`.
-    if let Some(bar) = unsafe { ptr.as_mut() } {
-        bar.redraw();
-    }
+pub fn song_back(owner: HWND) {
+    each(|bar| {
+        if bar.hwnd == owner {
+            bar.redraw();
+        }
+    });
 }
 
 /// Another window was activated: its title must not wait for the next tick.
 pub fn window_changed() {
-    let ptr = unsafe { GetWindowLongPtrW(BAR.get(), GWLP_USERDATA) } as *mut Topbar;
-    // SAFETY: same as in `configure`.
-    if let Some(bar) = unsafe { ptr.as_mut() }
-        && bar.config.zone_of(Module::Window).is_some()
-    {
-        bar.refresh();
-    }
+    each(|bar| {
+        if bar.config.zone_of(Module::Window).is_some() {
+            bar.refresh();
+        }
+    });
 }
 
 pub fn close() {
@@ -325,8 +321,8 @@ pub fn close() {
     tray::stop();
     media::stop();
     equalizer::stop();
-    let hwnd = BAR.replace(HWND::default());
-    if !hwnd.is_invalid() {
+    PLAYING.take();
+    for hwnd in BARS.take() {
         unsafe {
             let _ = DestroyWindow(hwnd);
         }
@@ -337,7 +333,7 @@ pub fn close() {
 /// arms a timer.
 pub fn tray_changed() {
     if is_open() {
-        unsafe { SetTimer(Some(BAR.get()), TIMER_TRAY, TRAY_MS, None) };
+        unsafe { SetTimer(Some(lead()), TIMER_TRAY, TRAY_MS, None) };
     }
 }
 
@@ -384,6 +380,56 @@ fn battery_glyph(b: &Battery) -> char {
 }
 
 impl Topbar {
+    /// Applies the settings that can change while it is open.
+    fn configure(&mut self, config: &Config) {
+        let old = std::mem::replace(&mut self.config, config.clone());
+        self.info = self.sampler.sample(config);
+        self.sync_equalizer();
+        if old.topbar_text_size != config.topbar_text_size {
+            self.text = None;
+        }
+        let size = |c: &Config| {
+            (
+                c.topbar_height,
+                c.topbar_gap,
+                c.topbar_text_size,
+                c.topbar_style,
+            )
+        };
+        if size(&old) != size(config) {
+            self.relayout();
+        } else {
+            self.redraw();
+        }
+    }
+
+    fn set_game(&mut self, game: Option<HWND>) {
+        let hidden = game.is_some();
+        if std::mem::replace(&mut self.game, game).is_some() == hidden {
+            return;
+        }
+        if hidden {
+            self.hide_tooltip();
+            self.close_panel();
+            self.ghost = None;
+            self.drop_card();
+        }
+        let show = if hidden { SW_HIDE } else { SW_SHOWNOACTIVATE };
+        unsafe {
+            let _ = ShowWindow(self.hwnd, show);
+        }
+        self.sync_backdrop();
+        self.sync_equalizer();
+    }
+
+    /// Closes the song card if it came out of this bar.
+    fn drop_card(&mut self) {
+        if player::is_active(self.hwnd) {
+            player::destroy();
+            self.redraw();
+        }
+    }
+
     fn px(&self, logical: f32) -> i32 {
         (logical * self.scale).round() as i32
     }
@@ -458,7 +504,7 @@ impl Topbar {
         self.laying_out = true;
         let dpi = crate::window::window_dpi(self.hwnd);
         let scale = dpi as f32 / 96.0;
-        let monitor = appbar::monitor_rect();
+        let monitor = self.monitor;
         let bar_h = (self.config.topbar_height_logical() * scale).round() as i32;
         let width = monitor.right - monitor.left;
         if scale != self.scale || width != self.width || bar_h != self.bar_h || self.text.is_none()
@@ -474,7 +520,7 @@ impl Topbar {
             media::set_cover_size(self.px(COVER) as u32);
         }
         let rect = if self.registered {
-            appbar::reserve_edge(self.hwnd, ABE_TOP, bar_h + self.gap() * 2)
+            appbar::reserve_edge(self.hwnd, ABE_TOP, bar_h + self.gap() * 2, monitor)
         } else {
             monitor
         };
@@ -668,13 +714,20 @@ impl Topbar {
 
     /// Measures only while there is something to see.
     fn sync_equalizer(&self) {
-        let shown = self.config.zone_of(Module::Media).is_some();
-        if shown
+        let shown = self.config.zone_of(Module::Media).is_some()
             && self.track.as_ref().is_some_and(|t| t.playing)
             && !self.fullscreen
-            && !self.hidden
-        {
-            equalizer::start(self.hwnd);
+            && self.game.is_none();
+        let any = PLAYING.with_borrow_mut(|playing| {
+            playing.retain(|&bar| bar != self.hwnd);
+            if shown {
+                playing.push(self.hwnd);
+            }
+            !playing.is_empty()
+        });
+        if any {
+            let lead = lead();
+            equalizer::start(if lead.is_invalid() { self.hwnd } else { lead });
         } else {
             equalizer::stop();
         }
@@ -684,7 +737,7 @@ impl Topbar {
     fn animate_equalizer(&mut self) {
         self.levels = equalizer::levels();
         player::set_levels(self.levels);
-        if self.animating || self.frames.is_some() || player::is_active() {
+        if self.animating || self.frames.is_some() || player::is_active(self.hwnd) {
             // The next highlight frame repaints everything, bars included.
             return;
         }
@@ -792,6 +845,8 @@ impl Topbar {
                 icons[*index].rect = *rect;
             }
             for icon in icons.iter_mut() {
+                icon.rect.left += self.monitor.left;
+                icon.rect.right += self.monitor.left;
                 icon.rect.top += self.top;
                 icon.rect.bottom += self.top;
             }
@@ -838,12 +893,9 @@ impl Topbar {
             let _ = GetCursorPos(&mut pt);
             GetForegroundWindow()
         };
-        let y = pt.y - self.top;
-        let inside = self
-            .panel
-            .as_ref()
-            .is_some_and(|p| contains(&p.rect, pt.x, y))
-            || self.chevron().is_some_and(|r| contains(&r, pt.x, y));
+        let (x, y) = (pt.x - self.monitor.left, pt.y - self.top);
+        let inside = self.panel.as_ref().is_some_and(|p| contains(&p.rect, x, y))
+            || self.chevron().is_some_and(|r| contains(&r, x, y));
         let switched = !foreground.is_invalid() && foreground != self.panel_foreground;
         if self.panel.is_none() || escape || switched || (clicked && !inside) {
             self.close_panel();
@@ -926,7 +978,7 @@ impl Topbar {
     /// The button under the mouse, which is where the highlight goes.
     fn highlight_target(&self) -> Option<Spot> {
         let kind = self.hovered?;
-        if kind == Kind::Item(Module::Media) && player::is_active() {
+        if kind == Kind::Item(Module::Media) && player::is_active(self.hwnd) {
             return None;
         }
         if let Kind::Icon(index) = kind {
@@ -1032,7 +1084,7 @@ impl Topbar {
         if let Some(h) = highlight.filter(|h| !h.spot.in_panel) {
             h.draw(pixmap, radius);
         }
-        let song_away = player::is_active();
+        let song_away = player::is_active(self.hwnd);
         for seg in &self.segments {
             if song_away && seg.kind == Kind::Item(Module::Media) {
                 continue;
@@ -1128,7 +1180,7 @@ impl Topbar {
 
         if let Some(dib) = &mut self.dib {
             dib.blit(&self.pixmap);
-            dib.push_to(self.hwnd, 0, self.top);
+            dib.push_to(self.hwnd, self.monitor.left, self.top);
         }
         self.sync_backdrop();
     }
@@ -1182,23 +1234,29 @@ impl Topbar {
     /// Moves the background effect to where the bar is now.
     fn sync_backdrop(&mut self) {
         let mut shapes = self.shapes();
-        if self.fullscreen || self.hidden {
+        if self.fullscreen || self.game.is_some() {
             shapes.clear();
         }
         for shape in &mut shapes {
+            shape.left += self.monitor.left;
+            shape.right += self.monitor.left;
             shape.top += self.top;
             shape.bottom += self.top;
         }
         let rounded = self.radius() > 0;
-        self.backdrop
-            .update(self.hwnd, self.config.topbar_effect, &shapes, rounded);
+        self.backdrop.update(
+            self.hwnd,
+            &self.monitor,
+            self.config.topbar_effect,
+            &shapes,
+            rounded,
+        );
     }
 
     /// Rereads the state and repaints only if something visible changed.
     fn refresh(&mut self) {
         let info = self.sampler.sample(&self.config);
-        let tray = tray::tick();
-        if info != self.info || tray {
+        if info != self.info {
             self.info = info;
             self.redraw();
         }
@@ -1264,13 +1322,13 @@ impl Topbar {
                 if let Some(s) = segment {
                     let inset = self.px(3.0);
                     let anchor = RECT {
-                        left: s.left,
+                        left: self.monitor.left + s.left,
                         top: self.top + self.gap() + inset,
-                        right: s.right,
+                        right: self.monitor.left + s.right,
                         bottom: self.top + self.bar_bottom() - inset,
                     };
                     let dpi = (self.scale * 96.0).round() as u32;
-                    player::toggle(anchor, dpi, self.config.text_scale());
+                    player::toggle(self.hwnd, anchor, dpi, self.config.text_scale());
                     // The song leaves the bar.
                     self.redraw();
                 }
@@ -1424,7 +1482,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             WM_MOUSEWHEEL => {
                 // Unlike the others, it carries screen coordinates.
                 let (x, y) = unpack_point(lparam);
-                let local = LPARAM(pack(x, y - bar.top));
+                let local = LPARAM(pack(x - bar.monitor.left, y - bar.top));
                 if let Some(Kind::Item(Module::Status | Module::Volume)) = bar.hit(local) {
                     let notches = (wparam.0 >> 16) as u16 as i16 as f32 / 120.0;
                     bar.sampler.change_volume(notches * VOLUME_STEP);
@@ -1436,7 +1494,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 }
             }
             WM_TIMER => match wparam.0 {
-                TIMER_TICK => bar.refresh(),
+                TIMER_TICK => {
+                    bar.refresh();
+                    if hwnd == lead() && tray::tick() {
+                        each(Topbar::redraw);
+                    }
+                }
                 TIMER_PANEL => bar.check_panel(),
                 TIMER_ANIM => {
                     bar.step_highlight();
@@ -1445,7 +1508,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 TIMER_TRAY => {
                     let _ = KillTimer(Some(hwnd), TIMER_TRAY);
                     if tray::take_changed() {
-                        bar.redraw();
+                        each(Topbar::redraw);
                     }
                 }
                 TIMER_TOOLTIP => {
@@ -1459,8 +1522,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 ABN_FULLSCREENAPP => {
                     bar.fullscreen = lparam.0 != 0;
                     if bar.fullscreen {
-                        player::destroy();
-                        bar.redraw();
+                        bar.drop_card();
                     }
                     bar.set_z();
                     bar.sync_backdrop();
@@ -1470,10 +1532,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 _ => {}
             },
             WM_APP_MEDIA => {
-                bar.track = media::current();
-                player::update(bar.track.as_ref());
-                bar.sync_equalizer();
-                bar.redraw();
+                let track = media::current();
+                player::update(track.as_ref());
+                each(|bar| {
+                    bar.track.clone_from(&track);
+                    bar.sync_equalizer();
+                    bar.redraw();
+                });
             }
             WM_APP_FRAME => {
                 if let Some(frames) = &bar.frames {
@@ -1485,11 +1550,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 }
                 bar.redraw();
             }
-            WM_APP_LEVELS => bar.animate_equalizer(),
+            WM_APP_LEVELS => each(Topbar::animate_equalizer),
             WM_APP_REREGISTER => {
                 bar.registered = appbar::add(hwnd, ABE_TOP);
                 bar.relayout();
-                tray::start();
+                if hwnd == lead() {
+                    tray::start();
+                }
             }
             WM_DPICHANGED | WM_DISPLAYCHANGE => bar.relayout(),
             WM_DESTROY => {
@@ -1511,9 +1578,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 
 /// The new Explorer knows neither our appbar nor the icons.
 pub fn explorer_restarted() {
-    if is_open() {
+    for hwnd in BARS.with_borrow(Vec::clone) {
         unsafe {
-            let _ = PostMessageW(Some(BAR.get()), WM_APP_REREGISTER, WPARAM(0), LPARAM(0));
+            let _ = PostMessageW(Some(hwnd), WM_APP_REREGISTER, WPARAM(0), LPARAM(0));
         }
     }
 }

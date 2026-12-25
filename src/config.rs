@@ -145,6 +145,10 @@ pub struct Config {
     /// Register as an AppBar so that maximized windows stop at the edge of the
     /// dock instead of being covered by it.
     pub reserve_space: bool,
+    /// Where each bar is: `primary`, `secondary`, `all` or a number, counting
+    /// from the primary monitor.
+    pub dock_monitor: String,
+    pub topbar_monitor: String,
     /// Hide the Windows taskbar while the dock is running.
     pub hide_taskbar: bool,
     /// Hide everything while a game is the active window, even in a window.
@@ -206,6 +210,8 @@ impl Default for Config {
             tooltip_delay_ms: 500,
             icon_size: 40,
             reserve_space: true,
+            dock_monitor: "primary".to_string(),
+            topbar_monitor: "primary".to_string(),
             hide_taskbar: true,
             hide_in_games: true,
             games: Vec::new(),

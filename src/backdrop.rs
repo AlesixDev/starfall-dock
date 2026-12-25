@@ -38,7 +38,14 @@ struct Pane {
 
 impl Backdrop {
     /// Puts the effect under `bar`, in the given screen rects.
-    pub fn update(&mut self, bar: HWND, effect: Effect, shapes: &[RECT], rounded: bool) {
+    pub fn update(
+        &mut self,
+        bar: HWND,
+        screen: &RECT,
+        effect: Effect,
+        shapes: &[RECT],
+        rounded: bool,
+    ) {
         let Some(accent) = effect.accent() else {
             self.panes.clear();
             self.effect = effect;
@@ -58,7 +65,6 @@ impl Backdrop {
             self.effect = effect;
         }
         // Never past the screen: there may be another monitor there.
-        let screen = crate::appbar::monitor_rect();
         for (i, pane) in self.panes.iter_mut().enumerate() {
             let area = shapes.get(i).map(|r| RECT {
                 left: r.left.max(screen.left),

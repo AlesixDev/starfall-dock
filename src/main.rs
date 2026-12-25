@@ -30,7 +30,7 @@ mod window;
 
 use tiny_skia::Pixmap;
 
-use windows::Win32::Foundation::{HANDLE, HWND, WAIT_FAILED, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{HANDLE, HWND, RECT, WAIT_FAILED, WAIT_OBJECT_0};
 use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, MSG, MSG_WAIT_FOR_MULTIPLE_OBJECTS_EX_FLAGS, MWMO_INPUTAVAILABLE,
@@ -87,6 +87,11 @@ pub struct AutohideState {
 /// is not needed.
 pub struct AppState {
     pub hwnd: HWND,
+    /// The dock that owns the config, the topbar and the tray icon; invalid if
+    /// it is this one.
+    pub main: HWND,
+    /// The one it is on.
+    pub monitor: RECT,
     pub config: config::Config,
     pub items: Vec<DockItem>,
     pub icon_cache: icons::IconCache,
@@ -133,23 +138,26 @@ pub struct AppState {
 }
 
 impl AppState {
-    fn new(config: config::Config, items: Vec<DockItem>, dpi: u32) -> Option<AppState> {
+    fn new(config: config::Config, monitor: RECT, pin_watch: taskbar::Watch) -> Option<AppState> {
+        let items = taskbar::scan(&config);
         Some(AppState {
             hwnd: HWND::default(),
+            main: HWND::default(),
+            monitor,
             config,
             items,
             icon_cache: icons::IconCache::default(),
             cursor_x: None,
             tooltip: TooltipState::default(),
             autohide: AutohideState::default(),
-            pin_watch: taskbar::Watch::new(),
+            pin_watch,
             dirty: true,
             pixmap: Pixmap::new(1, 1)?,
             dib: None,
             text: None,
             bar: None,
             backdrop: backdrop::Backdrop::default(),
-            dpi,
+            dpi: appbar::dpi_of(&monitor),
             win_x: 0,
             win_y: 0,
             win_w: 1,
@@ -167,6 +175,46 @@ impl AppState {
             game: None,
             relayout_guard: false,
         })
+    }
+
+    /// Icons, open apps and surface, once there is a window.
+    fn prepare(&mut self) {
+        icons::ensure_base(self, render::Metrics::new(self).icon.round() as u32);
+        icons::preload(self);
+        apps::refresh(self);
+        self.resize_surface();
+        render::relayout(self);
+    }
+
+    fn appear(&mut self) {
+        // The dock becomes a shell bar, not a window floating on top:
+        // `ABM_QUERYPOS` already accounts for where the taskbar is. Done even
+        // if no space is reserved: once registered, Windows tells it when
+        // something goes fullscreen.
+        appbar::register(self);
+        window::relayout_window(self);
+        window::show(self);
+        window::raise(self);
+        window::present(self);
+    }
+
+    /// A dock for another monitor, which follows the one in `main`. Its window
+    /// frees it.
+    pub fn open_extra(main: HWND, config: config::Config, monitor: RECT) -> Option<HWND> {
+        let mut state = AppState::new(config, monitor, taskbar::Watch::none())?;
+        state.main = main;
+        let state = Box::into_raw(Box::new(state));
+        let Some(hwnd) = window::create_window(state) else {
+            // SAFETY: nobody else took the pointer: the window never came to
+            // exist.
+            drop(unsafe { Box::from_raw(state) });
+            return None;
+        };
+        // SAFETY: same as in `main`.
+        let app = unsafe { &mut *state };
+        app.prepare();
+        app.appear();
+        Some(hwnd)
     }
 
     /// Recreates the pixmap and DIB at the current window size. Only happens at
@@ -210,10 +258,9 @@ fn main() {
 
     let config = config::load();
     anim::set_enabled(config.animations);
-    let items = taskbar::scan(&config);
-    let dpi = window::system_dpi();
+    let monitor = appbar::pick(&config.dock_monitor)[0];
 
-    let Some(state) = AppState::new(config, items, dpi) else {
+    let Some(state) = AppState::new(config, monitor, taskbar::Watch::new()) else {
         unsafe { OleUninitialize() };
         return;
     };
@@ -232,11 +279,7 @@ fn main() {
         // inside it the `WndProc` accesses the same pointer, so no long-lived
         // `&mut` may coexist with those reentrant calls.
         let app = unsafe { &mut *state };
-        icons::ensure_base(app, render::Metrics::new(app).icon.round() as u32);
-        icons::preload(app);
-        apps::refresh(app);
-        app.resize_surface();
-        render::relayout(app);
+        app.prepare();
         shell::add_tray_icon(app.hwnd);
 
         // Before reserving space: with the taskbar gone, `ABM_QUERYPOS` gives
@@ -249,19 +292,8 @@ fn main() {
         }
         winbar::spawn_guard();
         winbar::explorer_changed();
-        // The dock becomes a shell bar, not a window floating on top:
-        // `ABM_QUERYPOS` already accounts for where the taskbar is. Done even
-        // if no space is reserved: once registered, Windows tells it when
-        // something goes fullscreen.
-        appbar::register(app);
-        window::relayout_window(app);
-
-        window::show(app);
-        window::raise(app);
-        window::present(app);
-        if app.config.show_topbar {
-            topbar::open(app.hwnd, &app.config);
-        }
+        app.appear();
+        window::sync_screens(app);
     }
 
     run_message_loop(state);
@@ -329,9 +361,7 @@ fn run_message_loop(state: *mut AppState) {
                     }
                 );
                 let app = &mut *state;
-                taskbar::reload(app);
-                window::relayout_window(app);
-                window::present(app);
+                window::reload_pins(app);
                 app.pin_watch.rearm(kind);
             },
             // Abandoned wait: nothing safe to do except wait again, draining

@@ -92,6 +92,8 @@ impl MenuEntry {
 
 struct Menu<'a> {
     entries: &'a [MenuEntry],
+    /// Monitor it opens on.
+    screen: RECT,
     /// Position of each entry.
     rects: Vec<RECT>,
     width: i32,
@@ -158,7 +160,11 @@ fn open(owner: HWND, entries: &[MenuEntry], place: Place) -> Option<usize> {
 }
 
 fn run(owner: HWND, entries: &[MenuEntry], place: Place, previous: HWND) -> Option<usize> {
-    let mut menu = Menu::new(owner, entries)?;
+    let screen = match &place {
+        Place::Above(pt) => crate::appbar::monitor_at(*pt),
+        Place::Cursor | Place::ScreenCenter => crate::appbar::monitor_at_cursor(),
+    };
+    let mut menu = Menu::new(screen, entries)?;
     let (x, y) = menu.place(&place);
     menu.origin = (x, y);
     menu.pivot = menu.pivot(&place);
@@ -317,11 +323,10 @@ pub fn set_accent(hwnd: HWND, state: u32, color: u32) -> bool {
 }
 
 impl<'a> Menu<'a> {
-    fn new(owner: HWND, entries: &'a [MenuEntry]) -> Option<Menu<'a>> {
-        let dpi = crate::window::window_dpi(owner);
+    fn new(screen: RECT, entries: &'a [MenuEntry]) -> Option<Menu<'a>> {
+        let dpi = crate::appbar::dpi_of(&screen);
         let scale = dpi as f32 / 96.0;
         let px = |logical: f32| (logical * scale).round() as i32;
-        let screen = crate::appbar::monitor_rect();
         let text = TextRenderer::new(screen.right - screen.left, px(ROW_H), scale)?;
 
         let any_checked = entries
@@ -378,6 +383,7 @@ impl<'a> Menu<'a> {
         }
         Some(Menu {
             entries,
+            screen,
             rects,
             width,
             height,
@@ -487,7 +493,7 @@ impl<'a> Menu<'a> {
     }
 
     fn place(&self, place: &Place) -> (i32, i32) {
-        let screen = crate::appbar::monitor_rect();
+        let screen = self.screen;
         let gap = self.px(GAP);
         let (x, y) = match place {
             Place::ScreenCenter => (

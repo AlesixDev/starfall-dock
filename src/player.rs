@@ -61,8 +61,8 @@ const CLOSE_MS: u64 = 520;
 
 thread_local! {
     static WINDOW: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
-    /// The song is in the card and the bar leaves its place empty.
-    static ACTIVE: Cell<bool> = const { Cell::new(false) };
+    /// The bar the song came out of, which leaves its place empty.
+    static ACTIVE: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -119,8 +119,8 @@ fn with_player<R>(f: impl FnOnce(&mut Player) -> R) -> Option<R> {
 }
 
 /// Including while it closes.
-pub fn is_active() -> bool {
-    ACTIVE.get()
+pub fn is_active(bar: HWND) -> bool {
+    ACTIVE.get() == bar
 }
 
 /// Puts the card back over the bar.
@@ -135,22 +135,27 @@ pub fn is_open() -> bool {
     with_player(|p| !p.closing).unwrap_or(false)
 }
 
-/// Opens the card from `anchor`, the song in the bar in screen coordinates, or
+/// Opens the card from `anchor`, the song in `bar` in screen coordinates, or
 /// closes it.
-pub fn toggle(anchor: RECT, dpi: u32, bar_text: f32) {
+pub fn toggle(bar: HWND, anchor: RECT, dpi: u32, bar_text: f32) {
+    let owner = ACTIVE.get();
+    if owner != bar && !owner.is_invalid() {
+        destroy();
+        crate::topbar::song_back(owner);
+    }
     let open = with_player(|p| {
         p.close(!p.closing);
     });
     if open.is_none()
         && let Some(track) = media::current()
     {
-        create(anchor, dpi, bar_text, track);
+        create(bar, anchor, dpi, bar_text, track);
     }
 }
 
 /// Right away, without animation.
 pub fn destroy() {
-    ACTIVE.set(false);
+    ACTIVE.set(HWND::default());
     let hwnd = WINDOW.replace(HWND::default());
     if !hwnd.is_invalid() {
         unsafe {
@@ -180,7 +185,7 @@ pub fn set_levels(levels: [u8; equalizer::BANDS]) {
     });
 }
 
-fn create(anchor: RECT, dpi: u32, bar_text: f32, track: Track) {
+fn create(bar: HWND, anchor: RECT, dpi: u32, bar_text: f32, track: Track) {
     let Some(mut player) = Player::new(anchor, dpi, bar_text, track) else {
         return;
     };
@@ -219,7 +224,7 @@ fn create(anchor: RECT, dpi: u32, bar_text: f32, track: Track) {
             Box::into_raw(Box::new(player)) as isize,
         );
         WINDOW.set(hwnd);
-        ACTIVE.set(true);
+        ACTIVE.set(bar);
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         // Discards the click that opened it.
         pressed_since_last_call();
@@ -244,7 +249,10 @@ impl Player {
     fn new(anchor: RECT, dpi: u32, bar_text: f32, track: Track) -> Option<Player> {
         let scale = dpi as f32 / 96.0;
         let px = |logical: f32| (logical * scale).round() as i32;
-        let screen = crate::appbar::monitor_rect();
+        let screen = crate::appbar::monitor_at(POINT {
+            x: (anchor.left + anchor.right) / 2,
+            y: anchor.top,
+        });
         let (width, height, margin) = (px(WIDTH), px(HEIGHT), px(MARGIN));
         let gap = px(GAP);
         let left = ((anchor.left + anchor.right - width) / 2)
@@ -738,8 +746,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 if !player.frame() {
                     // `player` is gone afterwards.
                     // The bar shows the song again first, so that it never blinks.
-                    ACTIVE.set(false);
-                    crate::topbar::song_back();
+                    let bar = ACTIVE.replace(HWND::default());
+                    crate::topbar::song_back(bar);
                     destroy();
                 }
             }

@@ -102,6 +102,7 @@ Click the dock icon in the tray, or choose **Ajustes…** in the dock menu, to c
 | `topbar_style` | `"full"` | `"full"`, `"floating"` or `"islands"` |
 | `topbar_left` | `[]` | What goes on the left of the top bar, in order: `"start"`, `"search"`, `"window"`, `"previous"`, `"media"`, `"next"`, `"cpu"`, `"memory"`, `"tray"`, `"network"`, `"volume"`, `"battery"`, `"status"`, `"clock"`, `"desktop"`, `"settings"`, `"power"`. Whatever is in no list is not shown |
 | `topbar_center` | `["media"]` | The same for the center |
+| `dock_monitor`, `topbar_monitor` | `"primary"` | Where each bar is: `"primary"`, `"secondary"`, `"all"` or a number like `"3"`, counting the primary monitor first and the rest from left to right |
 | `topbar_right` | `["tray", "status", "clock", "power"]` | The same for the right |
 | `clock_date` | `"ddd d MMM"` | [Date format](https://learn.microsoft.com/windows/win32/intl/day--month--year--and-era-format-pictures) of the clock, or empty for no date |
 | `clock_seconds` | `false` | Show the seconds |
@@ -127,8 +128,6 @@ Click the dock icon in the tray, or choose **Ajustes…** in the dock menu, to c
 ```
 
 **Something else is wrong.** Start the dock with the `STARFALL_DEBUG` environment variable set, and it writes a log to `%TEMP%\starfall-dock.log`. It includes window and app names, so read it before sharing it.
-
-The dock and the top bar only appear on the primary monitor.
 
 ## <img src=".github/icons/layers.svg" width="20" height="20" alt="" /> Architecture
 
