@@ -1,4 +1,5 @@
 use windows::Networking::Connectivity::{NetworkConnectivityLevel, NetworkInformation};
+use windows::Win32::Foundation::FILETIME;
 use windows::Win32::Globalization::{
     DATE_LONGDATE, ENUM_DATE_FORMATS_FLAGS, GetDateFormatEx, GetTimeFormatEx, TIME_FORMAT_FLAGS,
     TIME_NOSECONDS,
@@ -7,9 +8,11 @@ use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{IMMDeviceEnumerator, MMDeviceEnumerator, eConsole, eRender};
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+use windows::Win32::System::Threading::GetSystemTimes;
 use windows::core::PCWSTR;
 
-use crate::config::Config;
+use crate::config::{Config, Module};
 use crate::util::{from_wide, wide};
 
 #[derive(Clone, PartialEq, Default)]
@@ -41,6 +44,11 @@ pub struct Snapshot {
     pub volume: Option<Volume>,
     /// `None` on machines without a battery.
     pub battery: Option<Battery>,
+    /// Percentages, only if they are shown.
+    pub cpu: Option<u32>,
+    pub memory: Option<u32>,
+    /// Title of the active window, only if it is shown.
+    pub window: Option<String>,
 }
 
 /// The network and the default audio device rarely change and cost more to
@@ -52,6 +60,10 @@ pub struct Sampler {
     ticks: u32,
     network: Network,
     endpoint: Option<IAudioEndpointVolume>,
+    /// Idle and total processor time in the previous reading.
+    times: (u64, u64),
+    cpu: u32,
+    window: Option<String>,
 }
 
 impl Sampler {
@@ -61,13 +73,41 @@ impl Sampler {
             self.endpoint = default_endpoint();
         }
         self.ticks = self.ticks.wrapping_add(1);
+        let shown = |module| config.zone_of(module).is_some();
+        if !shown(Module::Window) {
+            self.window = None;
+        } else if let Ok(title) = crate::apps::active_title() {
+            self.window = title;
+        }
         Snapshot {
             clock: clock(config),
             date: date(DATE_LONGDATE, PCWSTR::null()),
             network: self.network.clone(),
             volume: self.volume(),
             battery: battery(),
+            cpu: shown(Module::Cpu).then(|| self.cpu()),
+            memory: shown(Module::Memory).then(memory).flatten(),
+            window: self.window.clone(),
         }
+    }
+
+    /// Average since the previous reading.
+    fn cpu(&mut self) -> u32 {
+        let (mut idle, mut kernel, mut user) = Default::default();
+        let read = unsafe { GetSystemTimes(Some(&mut idle), Some(&mut kernel), Some(&mut user)) };
+        let ticks = |t: FILETIME| (t.dwHighDateTime as u64) << 32 | t.dwLowDateTime as u64;
+        // The kernel time includes the idle one.
+        let now = (ticks(idle), ticks(kernel) + ticks(user));
+        let (idle, total) = (
+            now.0.saturating_sub(self.times.0),
+            now.1.saturating_sub(self.times.1),
+        );
+        // Two readings in a row say nothing: 100 ms at least.
+        if read.is_ok() && total > 1_000_000 {
+            self.cpu = (100 - idle.min(total) * 100 / total) as u32;
+            self.times = now;
+        }
+        self.cpu
     }
 
     fn volume(&self) -> Option<Volume> {
@@ -171,6 +211,15 @@ fn default_endpoint() -> Option<IAudioEndpointVolume> {
             .Activate(CLSCTX_ALL, None)
             .ok()
     }
+}
+
+fn memory() -> Option<u32> {
+    let mut status = MEMORYSTATUSEX {
+        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    unsafe { GlobalMemoryStatusEx(&mut status) }.ok()?;
+    Some(status.dwMemoryLoad)
 }
 
 fn battery() -> Option<Battery> {

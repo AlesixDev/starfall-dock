@@ -36,36 +36,97 @@ pub enum TopbarStyle {
 }
 
 /// Something the top bar can show.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Module {
+    /// Opens the Start menu.
+    Start,
+    Search,
+    /// Title of the active window.
+    Window,
+    Previous,
     /// Current song.
     Media,
+    Next,
+    Cpu,
+    Memory,
     /// Arrow with the icons of the apps in the background.
     Tray,
-    /// Network, volume and battery.
+    Network,
+    Volume,
+    Battery,
+    /// Network, volume and battery, as a single button.
     Status,
     Clock,
+    /// Shows the desktop.
+    Desktop,
+    Settings,
     Power,
 }
 
 impl Module {
-    pub const ALL: [Module; 5] = [
+    pub const ALL: [Module; 17] = [
+        Module::Start,
+        Module::Search,
+        Module::Window,
+        Module::Previous,
         Module::Media,
+        Module::Next,
+        Module::Cpu,
+        Module::Memory,
         Module::Tray,
+        Module::Network,
+        Module::Volume,
+        Module::Battery,
         Module::Status,
         Module::Clock,
+        Module::Desktop,
+        Module::Settings,
         Module::Power,
     ];
 
     /// As written in the config.
     pub fn name(self) -> &'static str {
         match self {
+            Module::Start => "start",
+            Module::Search => "search",
+            Module::Window => "window",
+            Module::Previous => "previous",
             Module::Media => "media",
+            Module::Next => "next",
+            Module::Cpu => "cpu",
+            Module::Memory => "memory",
             Module::Tray => "tray",
+            Module::Network => "network",
+            Module::Volume => "volume",
+            Module::Battery => "battery",
             Module::Status => "status",
             Module::Clock => "clock",
+            Module::Desktop => "desktop",
+            Module::Settings => "settings",
             Module::Power => "power",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Module::Start => "Inicio",
+            Module::Search => "Buscar",
+            Module::Window => "Ventana activa",
+            Module::Previous => "Anterior",
+            Module::Media => "Canción",
+            Module::Next => "Siguiente",
+            Module::Cpu => "CPU",
+            Module::Memory => "RAM",
+            Module::Tray => "Bandeja",
+            Module::Network => "Red",
+            Module::Volume => "Volumen",
+            Module::Battery => "Batería",
+            Module::Status => "Estado",
+            Module::Clock => "Reloj",
+            Module::Desktop => "Escritorio",
+            Module::Settings => "Ajustes",
+            Module::Power => "Apagar",
         }
     }
 }
@@ -104,9 +165,27 @@ pub struct Config {
     /// Windows date format (`ddd d MMM`); empty for no date.
     pub clock_date: String,
     pub clock_seconds: bool,
-    pub effect: Effect,
-    /// Background of both bars, as `#rrggbb`.
-    pub color: String,
+    /// Volume and battery with their percentage.
+    pub topbar_percentages: bool,
+    /// Separation from the edges when it does not take the full width.
+    pub topbar_gap: u32,
+    pub topbar_radius: u32,
+    /// Percentage of the normal size.
+    pub topbar_text_size: u32,
+    /// Percentage the icon under the mouse grows to.
+    pub dock_zoom: u32,
+    /// Space between icons, at 96 DPI.
+    pub dock_gap: u32,
+    pub dock_radius: u32,
+    pub dock_effect: Effect,
+    pub topbar_effect: Effect,
+    /// Colors as `#rrggbb`.
+    pub dock_color: String,
+    pub topbar_color: String,
+    /// Text and icons of the top bar.
+    pub text_color: String,
+    /// Thin line around the bars.
+    pub borders: bool,
 }
 
 impl Default for Config {
@@ -130,8 +209,19 @@ impl Default for Config {
             topbar_right: vec![Module::Tray, Module::Status, Module::Clock, Module::Power],
             clock_date: "ddd d MMM".to_string(),
             clock_seconds: false,
-            effect: Effect::None,
-            color: "#18181c".to_string(),
+            topbar_percentages: false,
+            topbar_gap: 6,
+            topbar_radius: 12,
+            topbar_text_size: 100,
+            dock_zoom: 120,
+            dock_gap: 8,
+            dock_radius: 12,
+            dock_effect: Effect::None,
+            topbar_effect: Effect::None,
+            dock_color: "#18181c".to_string(),
+            topbar_color: "#18181c".to_string(),
+            text_color: "#ebebf0".to_string(),
+            borders: true,
         }
     }
 }
@@ -151,9 +241,31 @@ impl Config {
         self.topbar_height.clamp(24, 64) as f32
     }
 
-    /// The default color if `color` is not valid.
-    pub fn rgb(&self) -> [u8; 3] {
-        parse_color(&self.color).unwrap_or([24, 24, 28])
+    pub fn dock_gap_logical(&self) -> f32 {
+        self.dock_gap.min(60) as f32
+    }
+
+    /// How much the icon under the mouse grows, as a factor.
+    pub fn zoom(&self) -> f32 {
+        self.dock_zoom.clamp(100, 200) as f32 / 100.0
+    }
+
+    pub fn topbar_gap_logical(&self) -> f32 {
+        self.topbar_gap.min(60) as f32
+    }
+
+    pub fn text_scale(&self) -> f32 {
+        self.topbar_text_size.clamp(60, 200) as f32 / 100.0
+    }
+
+    /// One of the `*_color` keys; the default one if it is not valid.
+    pub fn color(&self, key: &str) -> [u8; 3] {
+        let (value, default) = match key {
+            "dock_color" => (&self.dock_color, [24, 24, 28]),
+            "topbar_color" => (&self.topbar_color, [24, 24, 28]),
+            _ => (&self.text_color, crate::render::WHITE),
+        };
+        parse_color(value).unwrap_or(default)
     }
 
     /// What goes in each of `ZONES`. A repeated module counts only once.
@@ -171,43 +283,29 @@ impl Config {
         })
     }
 
-    fn set_zones(&mut self, [left, center, right]: [Vec<Module>; 3]) {
-        self.topbar_left = left;
-        self.topbar_center = center;
-        self.topbar_right = right;
-    }
-
     /// Index in `ZONES`; `None` if it is not shown.
     pub fn zone_of(&self, module: Module) -> Option<usize> {
         self.zones().iter().position(|zone| zone.contains(&module))
     }
 
-    /// Takes a module to the end of another zone, or hides it.
-    pub fn move_to(&mut self, module: Module, zone: Option<usize>) {
-        if self.zone_of(module) == zone {
-            return;
-        }
+    /// The modules that are in no zone.
+    pub fn unused(&self) -> Vec<Module> {
+        let used = self.zones().concat();
+        let unused = Module::ALL.into_iter().filter(|m| !used.contains(m));
+        unused.collect()
+    }
+
+    /// Takes a module to a position of a zone, or out of all of them.
+    pub fn place(&mut self, module: Module, zone: Option<usize>, index: usize) {
         let mut zones = self.zones();
         for zone in &mut zones {
             zone.retain(|m| *m != module);
         }
         if let Some(zone) = zone {
-            zones[zone].push(module);
+            let index = index.min(zones[zone].len());
+            zones[zone].insert(index, module);
         }
-        self.set_zones(zones);
-    }
-
-    /// Swaps a module with its neighbor in the same zone.
-    pub fn shift(&mut self, module: Module, by: isize) {
-        let mut zones = self.zones();
-        for zone in &mut zones {
-            if let Some(at) = zone.iter().position(|m| *m == module)
-                && let Some(to) = at.checked_add_signed(by).filter(|&to| to < zone.len())
-            {
-                zone.swap(at, to);
-            }
-        }
-        self.set_zones(zones);
+        [self.topbar_left, self.topbar_center, self.topbar_right] = zones;
     }
 
     /// Same config with one key changed; `None` if the value is not valid.
@@ -276,6 +374,13 @@ pub fn load() -> Config {
             }
             Config::default()
         }
+    }
+}
+
+/// Back to the initial settings.
+pub fn reset() {
+    if let Some(path) = config_path() {
+        let _ = write(&path, &defaults().to_string());
     }
 }
 
@@ -400,11 +505,12 @@ mod tests {
     #[test]
     fn reads_colors_and_choices() {
         let config =
-            parse("color = \"#0a141e\"\neffect = \"blur\"\ntopbar_style = \"x\"\n").unwrap();
-        assert_eq!(config.rgb(), [10, 20, 30]);
-        assert_eq!(config.effect, Effect::Blur);
+            parse("dock_color = \"#0a141e\"\ndock_effect = \"blur\"\ntopbar_style = \"x\"\n")
+                .unwrap();
+        assert_eq!(config.color("dock_color"), [10, 20, 30]);
+        assert_eq!(config.dock_effect, Effect::Blur);
         assert_eq!(config.topbar_style, TopbarStyle::Full);
-        assert_eq!(config.text("effect").as_deref(), Some("blur"));
+        assert_eq!(config.text("dock_effect").as_deref(), Some("blur"));
         for bad in ["", "#fff", "0a141e", "#0a141g", "#ñañaña"] {
             assert_eq!(parse_color(bad), None);
         }
@@ -414,10 +520,8 @@ mod tests {
     fn modules_move_between_zones() {
         use Module::*;
         let mut config = Config::default();
-        config.move_to(Clock, Some(1));
-        config.shift(Clock, -1);
-        config.shift(Clock, -1);
-        config.move_to(Power, None);
+        config.place(Clock, Some(1), 0);
+        config.place(Power, None, 0);
         assert_eq!(
             config.zones(),
             [vec![], vec![Clock, Media], vec![Tray, Status]]

@@ -201,6 +201,18 @@ fn is_app_window(hwnd: HWND) -> bool {
     }
 }
 
+/// Title of the active window; `None` if it is not an app. `Err` while it is one
+/// of ours, which should not count.
+pub fn active_title() -> Result<Option<String>, ()> {
+    let hwnd = unsafe { GetForegroundWindow() };
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    if pid == std::process::id() {
+        return Err(());
+    }
+    Ok(is_app_window(hwnd).then(|| window_title(hwnd)))
+}
+
 pub fn window_title(hwnd: HWND) -> String {
     let mut buf = [0u16; 256];
     unsafe { GetWindowTextW(hwnd, &mut buf) };

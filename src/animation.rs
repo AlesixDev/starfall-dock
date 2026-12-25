@@ -1,4 +1,4 @@
-use crate::render::{INFLUENCE_ICONS, MAX_MAG, Metrics};
+use crate::render::{INFLUENCE_ICONS, Metrics};
 use crate::{AppState, AutohidePhase};
 
 /// Fraction of the remaining distance covered per frame.
@@ -20,7 +20,7 @@ pub fn update_targets(state: &mut AppState) {
                 // Cosine bell: 1.0 under the cursor, 0.0 at the edge of the
                 // influence radius, with zero slope at both ends.
                 let falloff = 0.5 * (1.0 + (std::f32::consts::PI * t).cos());
-                item.target_scale = 1.0 + (MAX_MAG - 1.0) * falloff;
+                item.target_scale = 1.0 + (m.zoom - 1.0) * falloff;
             }
         }
         None => {

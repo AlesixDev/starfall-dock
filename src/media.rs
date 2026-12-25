@@ -45,6 +45,8 @@ enum Event {
     /// An app that plays media was opened or closed.
     Sessions,
     TogglePlay,
+    Previous,
+    Next,
 }
 
 static WORKER: OnceLock<Sender<Event>> = OnceLock::new();
@@ -93,6 +95,18 @@ pub fn current() -> Option<Track> {
 pub fn toggle_play() {
     if let Some(worker) = WORKER.get() {
         let _ = worker.send(Event::TogglePlay);
+    }
+}
+
+pub fn previous() {
+    if let Some(worker) = WORKER.get() {
+        let _ = worker.send(Event::Previous);
+    }
+}
+
+pub fn next() {
+    if let Some(worker) = WORKER.get() {
+        let _ = worker.send(Event::Next);
     }
 }
 
@@ -166,6 +180,16 @@ fn run(events: &Sender<Event>, inbox: &Receiver<Event>) -> Result<()> {
             Event::TogglePlay => {
                 if let Some(session) = &shown {
                     let _ = session.TryTogglePlayPauseAsync();
+                }
+            }
+            Event::Previous => {
+                if let Some(session) = &shown {
+                    let _ = session.TrySkipPreviousAsync();
+                }
+            }
+            Event::Next => {
+                if let Some(session) = &shown {
+                    let _ = session.TrySkipNextAsync();
                 }
             }
         };

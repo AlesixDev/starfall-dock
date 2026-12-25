@@ -439,10 +439,13 @@ fn sync_backdrop(state: &mut AppState) {
         right: state.win_x + r.right().round() as i32,
         bottom: state.win_y + r.bottom().round() as i32,
     });
-    let effect = state.config.effect;
-    state
-        .backdrop
-        .update(state.hwnd, effect, bar.as_slice(), true);
+    let effect = state.config.dock_effect;
+    state.backdrop.update(
+        state.hwnd,
+        effect,
+        bar.as_slice(),
+        state.config.dock_radius > 0,
+    );
 }
 
 /// On top of everything, unless there is a fullscreen app.
@@ -656,15 +659,13 @@ fn apply_config(state: &mut AppState, next: Config) {
     }
     crate::util::dbg_log!("config: {next:?}");
     crate::settings::refresh();
-    let only_colors = next
-        == Config {
-            dock_opacity: next.dock_opacity,
-            topbar_opacity: next.topbar_opacity,
-            effect: next.effect,
-            color: next.color.clone(),
-            ..state.config.clone()
-        };
-    if only_colors {
+    let geometry = |c: &Config| {
+        let sizes = [c.icon_size, c.dock_gap, c.dock_zoom, c.dock_margin];
+        let windows = [c.autohide, c.reserve_space, c.hide_taskbar, c.show_topbar];
+        (sizes, windows, [c.show_trash, c.show_desktop])
+    };
+    let only_looks = geometry(&next) == geometry(&state.config);
+    if only_looks {
         // Dragging the slider: no need to negotiate the space again.
         state.config = next;
         crate::topbar::configure(&state.config);
@@ -790,6 +791,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 HSHELL_WINDOWCREATED | HSHELL_WINDOWDESTROYED | HSHELL_WINDOWACTIVATED
             ) {
                 SetTimer(Some(hwnd), TIMER_WINDOWS, WINDOWS_DEBOUNCE_MS, None);
+                crate::topbar::window_changed();
             }
             return LRESULT(0);
         }

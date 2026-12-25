@@ -28,20 +28,33 @@ use crate::text::{Font, TextRenderer};
 use crate::util::unpack_point;
 use crate::window::DibSection;
 
-const WIDTH: f32 = 380.0;
+const WIDTH: f32 = 460.0;
 const PAD: f32 = 18.0;
 const HEADER_H: f32 = 44.0;
-const TABS_H: f32 = 40.0;
-const CHOICE_H: f32 = 72.0;
-const SLIDER_H: f32 = 54.0;
-const TOGGLE_H: f32 = 36.0;
-/// Buttons of a `Place` row: order, and then zone.
-const PLACES: [&str; 6] = ["‹", "›", "Izq.", "Centro", "Der.", "No"];
-const PLACE_WIDTHS: [f32; 6] = [24.0, 24.0, 44.0, 58.0, 44.0, 36.0];
+const TABS_H: f32 = 42.0;
+const ROW_H: f32 = 34.0;
+const ELEMENTS_H: f32 = 480.0;
+/// Where the controls start; the labels go before.
+const CONTROL_X: f32 = 190.0;
+const VALUE_W: f32 = 54.0;
+/// Pieces of the elements editor.
+const CAPTION_H: f32 = 26.0;
+const CHIP_H: f32 = 28.0;
+const CHIP_GAP: f32 = 6.0;
 const CLOSE: &str = "\u{E8BB}";
 const DIMMED: [u8; 3] = [150, 150, 158];
+const DARK: [u8; 3] = [24, 24, 28];
+
+static BACKGROUNDS: &[&str] = &[
+    "#18181c", "#000000", "#3a3a40", "#14284a", "#2e1a4a", "#12382a", "#4a1820", "#4a2f14",
+];
+static INKS: &[&str] = &[
+    "#ebebf0", "#ffffff", "#9fc5ff", "#c9b0ff", "#9be8c0", "#ffb3ba", "#ffd9a0", "#18181c",
+];
+static ZONE_NAMES: [&str; ZONES.len() + 1] = ["Izquierda", "Centro", "Derecha", "Sin usar"];
 
 enum Row {
+    Title(&'static str),
     Slider {
         label: &'static str,
         key: &'static str,
@@ -50,6 +63,12 @@ enum Row {
         max: u32,
         step: u32,
         field: fn(&mut Config) -> &mut u32,
+    },
+    /// Hue, saturation or value of a color.
+    Hsv {
+        label: &'static str,
+        key: &'static str,
+        channel: usize,
     },
     Toggle {
         label: &'static str,
@@ -67,10 +86,11 @@ enum Row {
         key: &'static str,
         options: &'static [&'static str],
     },
-    /// Zone and order of something in the top bar.
-    Place { label: &'static str, module: Module },
+    /// Editor of what the top bar shows.
+    Elements,
     /// Lives in the registry rather than in the config.
     Autostart,
+    Reset,
 }
 
 static TABS: [(&str, &[Row]); 5] = [
@@ -87,6 +107,24 @@ static TABS: [(&str, &[Row]); 5] = [
                 field: |c| &mut c.icon_size,
             },
             Row::Slider {
+                label: "Aumento al pasar",
+                key: "dock_zoom",
+                unit: " %",
+                min: 100,
+                max: 200,
+                step: 5,
+                field: |c| &mut c.dock_zoom,
+            },
+            Row::Slider {
+                label: "Espacio entre iconos",
+                key: "dock_gap",
+                unit: " px",
+                min: 0,
+                max: 24,
+                step: 1,
+                field: |c| &mut c.dock_gap,
+            },
+            Row::Slider {
                 label: "Separación del borde",
                 key: "dock_margin",
                 unit: " px",
@@ -96,13 +134,13 @@ static TABS: [(&str, &[Row]); 5] = [
                 field: |c| &mut c.dock_margin,
             },
             Row::Slider {
-                label: "Opacidad del fondo",
-                key: "dock_opacity",
-                unit: " %",
+                label: "Esquinas",
+                key: "dock_radius",
+                unit: " px",
                 min: 0,
-                max: 100,
+                max: 30,
                 step: 1,
-                field: |c| &mut c.dock_opacity,
+                field: |c| &mut c.dock_radius,
             },
             Row::Toggle {
                 label: "Ocultar automáticamente",
@@ -153,38 +191,31 @@ static TABS: [(&str, &[Row]); 5] = [
                 field: |c| &mut c.topbar_height,
             },
             Row::Slider {
-                label: "Opacidad del fondo",
-                key: "topbar_opacity",
-                unit: " %",
+                label: "Separación del borde",
+                key: "topbar_gap",
+                unit: " px",
                 min: 0,
-                max: 100,
+                max: 24,
                 step: 1,
-                field: |c| &mut c.topbar_opacity,
+                field: |c| &mut c.topbar_gap,
             },
-        ],
-    ),
-    (
-        "Elementos",
-        &[
-            Row::Place {
-                label: "Canción",
-                module: Module::Media,
+            Row::Slider {
+                label: "Esquinas",
+                key: "topbar_radius",
+                unit: " px",
+                min: 0,
+                max: 24,
+                step: 1,
+                field: |c| &mut c.topbar_radius,
             },
-            Row::Place {
-                label: "Bandeja",
-                module: Module::Tray,
-            },
-            Row::Place {
-                label: "Estado",
-                module: Module::Status,
-            },
-            Row::Place {
-                label: "Reloj",
-                module: Module::Clock,
-            },
-            Row::Place {
-                label: "Apagar",
-                module: Module::Power,
+            Row::Slider {
+                label: "Tamaño del texto",
+                key: "topbar_text_size",
+                unit: " %",
+                min: 80,
+                max: 140,
+                step: 5,
+                field: |c| &mut c.topbar_text_size,
             },
             Row::Choice {
                 label: "Fecha del reloj",
@@ -196,18 +227,34 @@ static TABS: [(&str, &[Row]); 5] = [
                 ],
             },
             Row::Toggle {
-                label: "Mostrar los segundos",
+                label: "Segundos en el reloj",
                 key: "clock_seconds",
                 field: |c| &mut c.clock_seconds,
             },
+            Row::Toggle {
+                label: "Porcentajes de volumen y batería",
+                key: "topbar_percentages",
+                field: |c| &mut c.topbar_percentages,
+            },
         ],
     ),
+    ("Elementos", &[Row::Elements]),
     (
-        "Fondo",
+        "Colores",
         &[
+            Row::Title("Dock"),
+            Row::Slider {
+                label: "Opacidad",
+                key: "dock_opacity",
+                unit: " %",
+                min: 0,
+                max: 100,
+                step: 1,
+                field: |c| &mut c.dock_opacity,
+            },
             Row::Choice {
                 label: "Efecto",
-                key: "effect",
+                key: "dock_effect",
                 options: &[
                     ("Ninguno", "none"),
                     ("Desenfoque", "blur"),
@@ -216,16 +263,77 @@ static TABS: [(&str, &[Row]); 5] = [
             },
             Row::Colors {
                 label: "Color",
-                key: "color",
+                key: "dock_color",
+                options: BACKGROUNDS,
+            },
+            Row::Hsv {
+                label: "Tono",
+                key: "dock_color",
+                channel: 0,
+            },
+            Row::Hsv {
+                label: "Saturación",
+                key: "dock_color",
+                channel: 1,
+            },
+            Row::Hsv {
+                label: "Brillo",
+                key: "dock_color",
+                channel: 2,
+            },
+            Row::Title("Barra superior"),
+            Row::Slider {
+                label: "Opacidad",
+                key: "topbar_opacity",
+                unit: " %",
+                min: 0,
+                max: 100,
+                step: 1,
+                field: |c| &mut c.topbar_opacity,
+            },
+            Row::Choice {
+                label: "Efecto",
+                key: "topbar_effect",
                 options: &[
-                    "#18181c", "#000000", "#3a3a40", "#14284a", "#2e1a4a", "#12382a", "#4a1820",
-                    "#4a2f14",
+                    ("Ninguno", "none"),
+                    ("Desenfoque", "blur"),
+                    ("Acrílico", "acrylic"),
                 ],
+            },
+            Row::Colors {
+                label: "Color",
+                key: "topbar_color",
+                options: BACKGROUNDS,
+            },
+            Row::Hsv {
+                label: "Tono",
+                key: "topbar_color",
+                channel: 0,
+            },
+            Row::Hsv {
+                label: "Saturación",
+                key: "topbar_color",
+                channel: 1,
+            },
+            Row::Hsv {
+                label: "Brillo",
+                key: "topbar_color",
+                channel: 2,
+            },
+            Row::Colors {
+                label: "Texto e iconos",
+                key: "text_color",
+                options: INKS,
+            },
+            Row::Toggle {
+                label: "Línea en los bordes",
+                key: "borders",
+                field: |c| &mut c.borders,
             },
         ],
     ),
     (
-        "Windows",
+        "General",
         &[
             Row::Toggle {
                 label: "Ocultar la barra de tareas",
@@ -233,6 +341,7 @@ static TABS: [(&str, &[Row]); 5] = [
                 field: |c| &mut c.hide_taskbar,
             },
             Row::Autostart,
+            Row::Reset,
         ],
     ),
 ];
@@ -240,9 +349,8 @@ static TABS: [(&str, &[Row]); 5] = [
 impl Row {
     fn height(&self) -> f32 {
         match self {
-            Row::Choice { .. } | Row::Colors { .. } => CHOICE_H,
-            Row::Slider { .. } => SLIDER_H,
-            Row::Toggle { .. } | Row::Place { .. } | Row::Autostart => TOGGLE_H,
+            Row::Elements => ELEMENTS_H,
+            _ => ROW_H,
         }
     }
 
@@ -257,9 +365,10 @@ impl Row {
         }
     }
 
-    /// With auto-hide on no space is ever reserved.
     fn enabled(&self, config: &Config) -> bool {
         match self {
+            Row::Title(_) | Row::Elements => false,
+            // With auto-hide on no space is ever reserved.
             Row::Toggle { key, .. } => *key != "reserve_space" || !config.autohide,
             _ => true,
         }
@@ -271,6 +380,31 @@ enum Spot {
     Close,
     Tab(usize),
     Row(usize),
+    Chip(Module),
+}
+
+#[derive(Clone, Copy)]
+enum Drag {
+    Slider(usize),
+    Chip {
+        module: Module,
+        /// Where it was pressed and where it is now.
+        from: (i32, i32),
+        at: (i32, i32),
+    },
+}
+
+struct Chip {
+    module: Module,
+    zone: usize,
+    rect: RECT,
+}
+
+/// The elements editor, laid out for the current config.
+struct Board {
+    /// Caption included; the last one holds what is not shown.
+    zones: Vec<RECT>,
+    chips: Vec<Chip>,
 }
 
 struct Settings {
@@ -289,8 +423,12 @@ struct Settings {
     acrylic: bool,
     /// Under the mouse, or chosen with the arrow keys.
     active: Option<Spot>,
-    /// Slider being dragged.
-    dragging: Option<usize>,
+    drag: Option<Drag>,
+    /// Color being edited. Greys have no hue of their own: without this it
+    /// would be lost on the way.
+    hsv: [f32; 3],
+    /// Reset was pressed once.
+    confirm: bool,
 }
 
 thread_local! {
@@ -381,6 +519,33 @@ fn value_at(t: f32, min: u32, max: u32, step: u32) -> u32 {
     (min + steps * step).min(max)
 }
 
+/// Hue in degrees; saturation and value from 0 to 100.
+fn to_hsv(rgb: [u8; 3]) -> [f32; 3] {
+    let [r, g, b] = rgb.map(|c| c as f32 / 255.0);
+    let max = r.max(g).max(b);
+    let range = max - r.min(g).min(b);
+    let hue = if range == 0.0 {
+        0.0
+    } else if max == r {
+        ((g - b) / range).rem_euclid(6.0)
+    } else if max == g {
+        (b - r) / range + 2.0
+    } else {
+        (r - g) / range + 4.0
+    };
+    let saturation = if max == 0.0 { 0.0 } else { range / max };
+    [hue * 60.0, saturation * 100.0, max * 100.0]
+}
+
+fn to_rgb([hue, saturation, value]: [f32; 3]) -> [u8; 3] {
+    let (s, v) = (saturation / 100.0, value / 100.0);
+    [5.0, 3.0, 1.0].map(|n| {
+        let k = (n + hue / 60.0) % 6.0;
+        let c = v - v * s * k.min(4.0 - k).clamp(0.0, 1.0);
+        (c * 255.0).round() as u8
+    })
+}
+
 fn row_rects(rows: &[Row], scale: f32, width: i32) -> Vec<RECT> {
     let px = |logical: f32| (logical * scale).round() as i32;
     let mut y = px(HEADER_H) + px(TABS_H);
@@ -420,16 +585,28 @@ impl Settings {
             rects: row_rects(TABS[0].1, scale, width),
             pixmap: Pixmap::new(width as u32, height as u32)?,
             dib: DibSection::new(width, height, dpi)?,
-            text: TextRenderer::new(width, px(TOGGLE_H), scale)?,
+            text: TextRenderer::new(width, px(ROW_H), scale)?,
             acrylic: false,
             active: None,
-            dragging: None,
+            drag: None,
+            hsv: [0.0; 3],
+            confirm: false,
         })
     }
 
     fn px(&self, logical: f32) -> i32 {
         (logical * self.scale).round() as i32
     }
+
+    fn config(&self) -> Option<Config> {
+        crate::window::config(self.dock)
+    }
+
+    fn rows(&self) -> &'static [Row] {
+        TABS[self.tab].1
+    }
+
+    // --- geometry ----------------------------------------------------------
 
     fn close_rect(&self) -> RECT {
         let side = self.px(HEADER_H);
@@ -441,70 +618,78 @@ impl Settings {
         }
     }
 
-    fn rows(&self) -> &'static [Row] {
-        TABS[self.tab].1
-    }
-
-    /// Column `index` of `count`, between the side margins.
-    fn column(&self, index: usize, count: usize, top: i32, height: i32) -> RECT {
+    fn tab_rect(&self, index: usize) -> RECT {
         let pad = self.px(PAD);
         let width = self.width - pad * 2;
-        let at = |i: usize| pad + width * i as i32 / count as i32;
+        let at = |i: usize| pad + width * i as i32 / TABS.len() as i32;
+        let top = self.px(HEADER_H);
         RECT {
             left: at(index),
             top,
             right: at(index + 1),
-            bottom: top + height,
+            bottom: top + self.px(30.0),
         }
-    }
-
-    fn tab_rect(&self, index: usize) -> RECT {
-        self.column(index, TABS.len(), self.px(HEADER_H), self.px(30.0))
     }
 
     fn option_rect(&self, row: usize, index: usize, count: usize) -> RECT {
-        let top = self.rects[row].top + self.px(32.0);
-        self.column(index, count, top, self.px(30.0))
-    }
-
-    fn place_rects(&self, row: usize) -> [RECT; 6] {
-        let r = self.rects[row];
+        let (left, r) = (self.px(CONTROL_X), self.rects[row]);
+        let width = self.width - self.px(PAD) - left;
+        let at = |i: usize| left + width * i as i32 / count as i32;
         let inset = self.px(4.0);
-        let mut x = self.width - self.px(PAD) - self.px(PLACE_WIDTHS.iter().sum());
-        PLACE_WIDTHS.map(|width| {
-            let left = x;
-            x += self.px(width);
-            RECT {
-                left,
-                top: r.top + inset,
-                right: x,
-                bottom: r.bottom - inset,
+        RECT {
+            left: at(index),
+            top: r.top + inset,
+            right: at(index + 1),
+            bottom: r.bottom - inset,
+        }
+    }
+
+    /// Left and right ends of the sliders.
+    fn track(&self) -> (i32, i32) {
+        let right = self.width - self.px(PAD) - self.px(VALUE_W);
+        (self.px(CONTROL_X), right)
+    }
+
+    fn board(&self, config: &Config) -> Option<Board> {
+        let row = self
+            .rows()
+            .iter()
+            .position(|r| matches!(r, Row::Elements))?;
+        let (pad, gap) = (self.px(PAD), self.px(CHIP_GAP));
+        let (caption, chip_h) = (self.px(CAPTION_H), self.px(CHIP_H));
+        let mut lists = config.zones().to_vec();
+        lists.push(config.unused());
+        let mut y = self.rects[row].top;
+        let (mut zones, mut chips) = (Vec::new(), Vec::new());
+        for (zone, modules) in lists.into_iter().enumerate() {
+            let top = y;
+            y += caption;
+            let mut x = pad + gap;
+            for module in modules {
+                let width = self.text.measure(Font::Text, module.label()).0 + self.px(20.0);
+                if x + width > self.width - pad - gap && x > pad + gap {
+                    x = pad + gap;
+                    y += chip_h + gap;
+                }
+                let rect = RECT {
+                    left: x,
+                    top: y,
+                    right: x + width,
+                    bottom: y + chip_h,
+                };
+                chips.push(Chip { module, zone, rect });
+                x += width + gap;
             }
-        })
-    }
-
-    /// One of the `PLACES` buttons.
-    fn arrange(&self, module: Module, button: usize) {
-        let Some(mut config) = crate::window::config(self.dock) else {
-            return;
-        };
-        match button {
-            0 => config.shift(module, -1),
-            1 => config.shift(module, 1),
-            _ => config.move_to(module, Some(button - 2).filter(|&zone| zone < ZONES.len())),
+            y += chip_h + gap;
+            zones.push(RECT {
+                left: pad,
+                top,
+                right: self.width - pad,
+                bottom: y,
+            });
+            y += gap;
         }
-        let zones = config.zones();
-        crate::window::change_config(self.dock, config);
-        for (key, zone) in ZONES.iter().zip(zones) {
-            let names: toml_edit::Value = zone.iter().map(|m| m.name()).collect();
-            config::save(key, names);
-        }
-    }
-
-    fn open_tab(&mut self, tab: usize) {
-        self.tab = tab;
-        self.rects = row_rects(self.rows(), self.scale, self.width);
-        refresh();
+        Some(Board { zones, chips })
     }
 
     fn hit(&self, x: i32, y: i32) -> Option<Spot> {
@@ -514,7 +699,11 @@ impl Settings {
         if let Some(tab) = (0..TABS.len()).find(|&i| contains(&self.tab_rect(i), x, y)) {
             return Some(Spot::Tab(tab));
         }
-        let config = crate::window::config(self.dock)?;
+        let config = self.config()?;
+        if let Some(board) = self.board(&config) {
+            let chip = board.chips.iter().find(|c| contains(&c.rect, x, y))?;
+            return Some(Spot::Chip(chip.module));
+        }
         let index = self.rects.iter().position(|r| contains(r, x, y))?;
         self.rows()[index]
             .enabled(&config)
@@ -523,31 +712,81 @@ impl Settings {
 
     // --- changes -----------------------------------------------------------
 
-    fn set_slider(&self, index: usize, new: impl Fn(u32) -> u32) {
-        let Some(mut config) = crate::window::config(self.dock) else {
-            return;
-        };
-        if let Row::Slider { field, .. } = &self.rows()[index] {
-            let value = field(&mut config);
-            *value = new(*value);
-            crate::window::change_config(self.dock, config);
+    /// Minimum, maximum, step, value and unit of the rows with a slider.
+    fn slider(&self, row: &Row, config: &mut Config) -> Option<(u32, u32, u32, u32, &'static str)> {
+        match row {
+            Row::Slider {
+                min,
+                max,
+                step,
+                unit,
+                field,
+                ..
+            } => Some((*min, *max, *step, *field(config), unit)),
+            Row::Hsv { key, channel, .. } => {
+                let value = self.hsv_of(config, key)[*channel].round() as u32;
+                let (max, unit) = if *channel == 0 {
+                    (359, "°")
+                } else {
+                    (100, " %")
+                };
+                Some((0, max, 1, value.min(max), unit))
+            }
+            _ => None,
         }
     }
 
-    fn drag_to(&self, index: usize, x: i32) {
-        if let Row::Slider { min, max, step, .. } = &self.rows()[index] {
-            let pad = self.px(PAD) as f32;
-            let t = (x as f32 - pad) / (self.width as f32 - pad * 2.0);
-            self.set_slider(index, |_| value_at(t, *min, *max, *step));
+    fn hsv_of(&self, config: &Config, key: &str) -> [f32; 3] {
+        let rgb = config.color(key);
+        if to_rgb(self.hsv) == rgb {
+            self.hsv
+        } else {
+            to_hsv(rgb)
+        }
+    }
+
+    fn set_slider(&mut self, index: usize, value: u32) {
+        let Some(mut config) = self.config() else {
+            return;
+        };
+        match &self.rows()[index] {
+            Row::Slider { field, .. } => *field(&mut config) = value,
+            Row::Hsv { key, channel, .. } => {
+                self.hsv = self.hsv_of(&config, key);
+                self.hsv[*channel] = value as f32;
+                let [r, g, b] = to_rgb(self.hsv);
+                let color = format!("#{r:02x}{g:02x}{b:02x}");
+                if let Some(next) = config.with(key, color.into()) {
+                    config = next;
+                }
+                // The color may be the same, with another hue.
+                refresh();
+            }
+            _ => return,
+        }
+        crate::window::change_config(self.dock, config);
+    }
+
+    fn slide_to(&mut self, index: usize, x: i32) {
+        let Some(mut config) = self.config() else {
+            return;
+        };
+        if let Some((min, max, step, ..)) = self.slider(&self.rows()[index], &mut config) {
+            let (left, right) = self.track();
+            let t = (x - left) as f32 / (right - left) as f32;
+            self.set_slider(index, value_at(t, min, max, step));
         }
     }
 
     /// Writes the slider to the file. Not done while dragging.
     fn save_slider(&self, index: usize) {
-        if let (Row::Slider { key, field, .. }, Some(mut config)) =
-            (&self.rows()[index], crate::window::config(self.dock))
-        {
-            config::save(key, i64::from(*field(&mut config)));
+        let Some(mut config) = self.config() else {
+            return;
+        };
+        match &self.rows()[index] {
+            Row::Slider { key, field, .. } => config::save(key, i64::from(*field(&mut config))),
+            Row::Hsv { key, .. } => config::save(key, config.text(key).unwrap_or_default()),
+            _ => {}
         }
     }
 
@@ -555,22 +794,14 @@ impl Settings {
         let Some((key, _)) = self.rows()[index].options() else {
             return;
         };
-        let next = crate::window::config(self.dock).and_then(|c| c.with(key, value.into()));
-        if let Some(next) = next {
+        if let Some(next) = self.config().and_then(|c| c.with(key, value.into())) {
             crate::window::change_config(self.dock, next);
             config::save(key, value);
         }
     }
 
-    /// Click on a row, or Enter with `x` as `None`.
-    fn press_row(&self, index: usize, at: Option<(i32, i32)>) {
-        if let (Row::Place { module, .. }, Some((x, y))) = (&self.rows()[index], at) {
-            let rects = self.place_rects(index);
-            if let Some(button) = rects.iter().position(|r| contains(r, x, y)) {
-                self.arrange(*module, button);
-            }
-            return;
-        }
+    /// Click on a row, or Enter with `at` as `None`.
+    fn press_row(&mut self, index: usize, at: Option<(i32, i32)>) {
         let Some((_, values)) = self.rows()[index].options() else {
             self.toggle(index);
             return;
@@ -586,14 +817,8 @@ impl Settings {
 
     /// Previous or next option, from the keyboard.
     fn cycle(&self, index: usize, by: isize) {
-        if let Row::Place { module, .. } = &self.rows()[index] {
-            self.arrange(*module, usize::from(by > 0));
-            return;
-        }
-        let (Some((key, values)), Some(config)) = (
-            self.rows()[index].options(),
-            crate::window::config(self.dock),
-        ) else {
+        let (Some((key, values)), Some(config)) = (self.rows()[index].options(), self.config())
+        else {
             return;
         };
         let current = config.text(key);
@@ -603,10 +828,10 @@ impl Settings {
         }
     }
 
-    fn toggle(&self, index: usize) {
+    fn toggle(&mut self, index: usize) {
         match &self.rows()[index] {
             Row::Toggle { key, field, .. } => {
-                let Some(mut config) = crate::window::config(self.dock) else {
+                let Some(mut config) = self.config() else {
                     return;
                 };
                 let value = field(&mut config);
@@ -621,8 +846,50 @@ impl Settings {
                 }
                 refresh();
             }
+            Row::Reset => {
+                if std::mem::replace(&mut self.confirm, true) {
+                    self.confirm = false;
+                    crate::window::change_config(self.dock, Config::default());
+                    config::reset();
+                }
+                refresh();
+            }
             _ => {}
         }
+    }
+
+    /// Zone and position in it where a dragged element would land.
+    fn target(&self, module: Module, (x, y): (i32, i32)) -> Option<(usize, usize)> {
+        let board = self.board(&self.config()?)?;
+        let zone = board.zones.iter().position(|r| y < r.bottom)?;
+        let before = |r: &RECT| r.bottom < y || (r.top <= y && (r.left + r.right) / 2 < x);
+        let index = (board.chips.iter())
+            .filter(|c| c.zone == zone && c.module != module && before(&c.rect))
+            .count();
+        Some((zone, index))
+    }
+
+    fn drop_chip(&self, module: Module, at: (i32, i32)) {
+        let (Some((zone, index)), Some(mut config)) = (self.target(module, at), self.config())
+        else {
+            refresh();
+            return;
+        };
+        config.place(module, Some(zone).filter(|&z| z < ZONES.len()), index);
+        let zones = config.zones();
+        crate::window::change_config(self.dock, config);
+        for (key, zone) in ZONES.iter().zip(zones) {
+            let names: toml_edit::Value = zone.iter().map(|m| m.name()).collect();
+            config::save(key, names);
+        }
+        refresh();
+    }
+
+    fn open_tab(&mut self, tab: usize) {
+        self.tab = tab;
+        self.rects = row_rects(self.rows(), self.scale, self.width);
+        self.confirm = false;
+        refresh();
     }
 
     // --- input -------------------------------------------------------------
@@ -630,14 +897,24 @@ impl Settings {
     fn set_active(&mut self, active: Option<Spot>) {
         if active != self.active {
             self.active = active;
+            self.confirm = false;
             refresh();
         }
     }
 
     fn on_mouse_move(&mut self, x: i32, y: i32) {
-        if let Some(index) = self.dragging {
-            self.drag_to(index, x);
-            return;
+        match &mut self.drag {
+            Some(Drag::Slider(index)) => {
+                let index = *index;
+                self.slide_to(index, x);
+                return;
+            }
+            Some(Drag::Chip { at, .. }) => {
+                *at = (x, y);
+                refresh();
+                return;
+            }
+            None => {}
         }
         let mut tme = TRACKMOUSEEVENT {
             cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
@@ -652,21 +929,38 @@ impl Settings {
     }
 
     fn on_press(&mut self, x: i32, y: i32) {
-        if let Some(Spot::Row(index)) = self.hit(x, y)
-            && matches!(self.rows()[index], Row::Slider { .. })
-        {
-            self.dragging = Some(index);
-            unsafe { SetCapture(self.hwnd) };
-            self.drag_to(index, x);
+        let drag = match self.hit(x, y) {
+            Some(Spot::Row(index))
+                if matches!(self.rows()[index], Row::Slider { .. } | Row::Hsv { .. }) =>
+            {
+                // The label is not part of the slider.
+                if x < self.px(CONTROL_X) - self.px(8.0) {
+                    return;
+                }
+                Drag::Slider(index)
+            }
+            Some(Spot::Chip(module)) => Drag::Chip {
+                module,
+                from: (x, y),
+                at: (x, y),
+            },
+            _ => return,
+        };
+        self.drag = Some(drag);
+        unsafe { SetCapture(self.hwnd) };
+        if let Drag::Slider(index) = drag {
+            self.slide_to(index, x);
         }
     }
 
     fn end_drag(&mut self) -> bool {
-        let dragged = self.dragging.take();
-        if let Some(index) = dragged {
-            self.save_slider(index);
+        let drag = self.drag.take();
+        match drag {
+            Some(Drag::Slider(index)) => self.save_slider(index),
+            Some(Drag::Chip { module, from, at }) if from != at => self.drop_chip(module, at),
+            _ => {}
         }
-        dragged.is_some()
+        drag.is_some()
     }
 
     fn on_key(&mut self, key: VIRTUAL_KEY) {
@@ -682,16 +976,19 @@ impl Settings {
                 self.open_tab((self.tab + 1) % TABS.len());
             }
             (VK_LEFT | VK_RIGHT, Some(index)) => {
-                self.cycle(index, if key == VK_LEFT { -1 } else { 1 });
-                if let Row::Slider { min, max, step, .. } = &self.rows()[index] {
-                    self.set_slider(index, |v| {
-                        let v = if key == VK_LEFT {
-                            v.saturating_sub(*step)
-                        } else {
-                            v.saturating_add(*step)
-                        };
-                        v.clamp(*min, *max)
-                    });
+                let back = key == VK_LEFT;
+                self.cycle(index, if back { -1 } else { 1 });
+                let Some(mut config) = self.config() else {
+                    return;
+                };
+                let slider = self.slider(&self.rows()[index], &mut config);
+                if let Some((min, max, step, value, _)) = slider {
+                    let value = if back {
+                        value.saturating_sub(step)
+                    } else {
+                        value.saturating_add(step)
+                    };
+                    self.set_slider(index, value.clamp(min, max));
                     self.save_slider(index);
                 }
             }
@@ -701,204 +998,277 @@ impl Settings {
     }
 
     fn move_active(&mut self, by: isize) {
-        let Some(config) = crate::window::config(self.dock) else {
+        let Some(config) = self.config() else {
             return;
         };
         let from = match self.active {
             Some(Spot::Row(index)) => Some(index),
             _ => None,
         };
-        let next = crate::menu::step(from, by, self.rows().len(), |i| {
-            self.rows()[i].enabled(&config)
-        });
+        let rows = self.rows();
+        let next = crate::menu::step(from, by, rows.len(), |i| rows[i].enabled(&config));
         self.set_active(next.map(Spot::Row));
     }
 
     // --- drawing -----------------------------------------------------------
 
     fn draw(&mut self) {
-        let Some(mut config) = crate::window::config(self.dock) else {
+        let Some(mut config) = self.config() else {
             return;
         };
-        let scale = self.scale;
-        let pad = self.px(PAD);
-        let (header, close) = (self.px(HEADER_H), self.close_rect());
-        let (label_dy, track_dy) = (self.px(17.0), self.px(38.0));
-        let (switch_w, switch_h) = (34.0 * scale, 18.0 * scale);
-        let tabs: Vec<RECT> = (0..TABS.len()).map(|i| self.tab_rect(i)).collect();
-        // Buttons of the rows with several options.
-        let options: Vec<Vec<RECT>> = (self.rows().iter().enumerate())
-            .map(|(i, row)| {
-                let count = row.options().map_or(0, |(_, values)| values.len());
-                (0..count).map(|n| self.option_rect(i, n, count)).collect()
-            })
-            .collect();
-        let places: Vec<_> = (0..self.rows().len())
-            .map(|i| self.place_rects(i))
-            .collect();
-        let rows = self.rows();
-        let dark = Color::from_rgba8(24, 24, 28, 255);
-        let (text, pixmap) = (&self.text, &mut self.pixmap);
-        let white = |alpha| Color::from_rgba8(255, 255, 255, alpha);
-        let solid = Color::from_rgba8(WHITE[0], WHITE[1], WHITE[2], 255);
-        let fill = |pixmap: &mut Pixmap, l: f32, t: f32, w: f32, h: f32, r: f32, color| {
-            if let Some(rect) = Rect::from_xywh(l, t, w, h) {
-                fill_rounded(pixmap, rect, r, color);
-            }
-        };
-
+        let mut pixmap = std::mem::replace(
+            &mut self.pixmap,
+            match Pixmap::new(1, 1) {
+                Some(empty) => empty,
+                None => return,
+            },
+        );
         pixmap.fill(if self.acrylic {
             Color::TRANSPARENT
         } else {
-            Color::from_rgba8(24, 24, 28, 255)
+            rgb(DARK)
         });
-        text.draw(pixmap, Font::Text, "Ajustes", pad, header / 2, WHITE);
+        self.draw_header(&mut pixmap);
+        for (index, row) in self.rows().iter().enumerate() {
+            self.draw_row(&mut pixmap, index, row, &mut config);
+        }
+        if let Some(board) = self.board(&config) {
+            self.draw_board(&mut pixmap, &board);
+        }
+        self.pixmap = pixmap;
+        self.dib.blit(&self.pixmap);
+    }
+
+    fn label(&self, pixmap: &mut Pixmap, text: &str, x: i32, mid: i32, color: [u8; 3]) {
+        self.text.draw(pixmap, Font::Text, text, x, mid, color);
+    }
+
+    fn button(&self, pixmap: &mut Pixmap, r: &RECT, color: Color) {
+        let gap = 2.0 * self.scale;
+        let (w, h) = ((r.right - r.left) as f32, (r.bottom - r.top) as f32);
+        let (x, y) = (r.left as f32 + gap, r.top as f32);
+        fill(pixmap, x, y, w - gap * 2.0, h, 6.0 * self.scale, color);
+    }
+
+    fn centered(&self, pixmap: &mut Pixmap, r: &RECT, text: &str, color: [u8; 3]) {
+        let x = (r.left + r.right - self.text.measure(Font::Text, text).0) / 2;
+        self.label(pixmap, text, x, (r.top + r.bottom) / 2, color);
+    }
+
+    fn draw_header(&self, pixmap: &mut Pixmap) {
+        let mid = self.px(HEADER_H) / 2;
+        self.label(pixmap, "Ajustes", self.px(PAD), mid, WHITE);
+        let close = self.close_rect();
         if self.active == Some(Spot::Close) {
-            let inset = 7.0 * scale;
-            let side = header as f32 - inset * 2.0;
-            let left = close.left as f32 + inset;
+            let inset = 7.0 * self.scale;
+            let side = close.bottom as f32 - inset * 2.0;
+            let x = close.left as f32 + inset;
             fill(
                 pixmap,
-                left,
+                x,
                 inset,
                 side,
                 side,
-                5.0 * scale,
+                5.0 * self.scale,
                 hover_color(1.0),
             );
         }
-        let glyph_x = (close.left + close.right - text.measure(Font::Icon, CLOSE).0) / 2;
-        text.draw(pixmap, Font::Icon, CLOSE, glyph_x, header / 2, WHITE);
-
-        let centered = |pixmap: &mut Pixmap, r: &RECT, label: &str, color| {
-            let x = (r.left + r.right - text.measure(Font::Text, label).0) / 2;
-            text.draw(pixmap, Font::Text, label, x, (r.top + r.bottom) / 2, color);
-        };
-        let button = |pixmap: &mut Pixmap, r: &RECT, color| {
-            let (l, t) = (r.left as f32 + 2.0 * scale, r.top as f32);
-            let (w, h) = (
-                (r.right - r.left) as f32 - 4.0 * scale,
-                (r.bottom - r.top) as f32,
-            );
-            fill(pixmap, l, t, w, h, 6.0 * scale, color);
-        };
-        for (i, ((label, _), r)) in TABS.iter().zip(&tabs).enumerate() {
+        let x = (close.left + close.right - self.text.measure(Font::Icon, CLOSE).0) / 2;
+        self.text.draw(pixmap, Font::Icon, CLOSE, x, mid, WHITE);
+        for (i, (label, _)) in TABS.iter().enumerate() {
+            let r = self.tab_rect(i);
             if i == self.tab {
-                button(pixmap, r, white(40));
+                self.button(pixmap, &r, white(40));
             } else if self.active == Some(Spot::Tab(i)) {
-                button(pixmap, r, hover_color(0.6));
+                self.button(pixmap, &r, hover_color(0.6));
             }
-            centered(pixmap, r, label, if i == self.tab { WHITE } else { DIMMED });
+            let color = if i == self.tab { WHITE } else { DIMMED };
+            self.centered(pixmap, &r, label, color);
         }
+    }
 
-        for (index, (row, r)) in rows.iter().zip(&self.rects).enumerate() {
-            let enabled = row.enabled(&config);
-            let color = if enabled { WHITE } else { DIMMED };
-            let mid = (r.top + r.bottom) / 2;
-            let right = self.width - pad;
-            if enabled && self.active == Some(Spot::Row(index)) {
-                let inset = pad as f32 / 2.0;
-                let (w, h) = (self.width as f32 - inset * 2.0, (r.bottom - r.top) as f32);
-                fill(
-                    pixmap,
-                    inset,
-                    r.top as f32,
-                    w,
-                    h,
-                    5.0 * scale,
-                    hover_color(0.6),
-                );
+    fn draw_row(&self, pixmap: &mut Pixmap, index: usize, row: &Row, config: &mut Config) {
+        let r = self.rects[index];
+        let scale = self.scale;
+        let (pad, mid) = (self.px(PAD), (r.top + r.bottom) / 2);
+        let right = self.width - pad;
+        let enabled = row.enabled(config);
+        let ink = if enabled { WHITE } else { DIMMED };
+        if enabled && self.active == Some(Spot::Row(index)) {
+            let inset = pad as f32 / 2.0;
+            let (w, h) = (self.width as f32 - inset * 2.0, (r.bottom - r.top) as f32);
+            fill(
+                pixmap,
+                inset,
+                r.top as f32,
+                w,
+                h,
+                5.0 * scale,
+                hover_color(0.6),
+            );
+        }
+        if let Some((min, max, _, value, unit)) = self.slider(row, config) {
+            if let Row::Slider { label, .. } | Row::Hsv { label, .. } = row {
+                self.label(pixmap, label, pad, mid, ink);
             }
-            let (label, on) = match row {
-                Row::Choice {
-                    label,
-                    key,
-                    options: names,
-                } => {
-                    text.draw(pixmap, Font::Text, label, pad, r.top + label_dy, WHITE);
-                    let current = config.text(key);
-                    for ((name, value), r) in names.iter().zip(&options[index]) {
-                        let on = current.as_deref() == Some(*value);
-                        button(pixmap, r, if on { solid } else { white(24) });
-                        centered(pixmap, r, name, if on { [24, 24, 28] } else { WHITE });
-                    }
-                    continue;
-                }
-                Row::Place { label, module } => {
-                    let zone = config.zone_of(*module);
-                    let color = if zone.is_some() { WHITE } else { DIMMED };
-                    text.draw(pixmap, Font::Text, label, pad, mid, color);
-                    for (i, (name, r)) in PLACES.iter().zip(&places[index]).enumerate() {
-                        let on = i >= 2 && zone.unwrap_or(ZONES.len()) == i - 2;
-                        button(pixmap, r, if on { solid } else { white(24) });
-                        centered(pixmap, r, name, if on { [24, 24, 28] } else { WHITE });
-                    }
-                    continue;
-                }
-                Row::Colors {
-                    label,
-                    options: colors,
-                    ..
-                } => {
-                    text.draw(pixmap, Font::Text, label, pad, r.top + label_dy, WHITE);
-                    for (value, r) in colors.iter().zip(&options[index]) {
-                        let [red, green, blue] = config::parse_color(value).unwrap_or_default();
-                        let on = config.rgb() == [red, green, blue];
-                        // A ring around the current one.
-                        button(pixmap, r, if on { solid } else { white(60) });
-                        let ring = (if on { 2.0 } else { 1.0 }) * scale;
-                        let (l, t) = (r.left as f32 + 2.0 * scale + ring, r.top as f32 + ring);
-                        let w = (r.right - r.left) as f32 - 4.0 * scale - ring * 2.0;
-                        let h = (r.bottom - r.top) as f32 - ring * 2.0;
-                        let color = Color::from_rgba8(red, green, blue, 255);
-                        fill(pixmap, l, t, w, h, 6.0 * scale - ring, color);
-                    }
-                    continue;
-                }
-                Row::Slider {
-                    label,
-                    unit,
-                    min,
-                    max,
-                    field,
-                    ..
-                } => {
-                    let value = *field(&mut config);
-                    let shown = format!("{value}{unit}");
-                    let label_y = r.top + label_dy;
-                    text.draw(pixmap, Font::Text, label, pad, label_y, WHITE);
-                    let x = right - text.measure(Font::Text, &shown).0;
-                    text.draw(pixmap, Font::Text, &shown, x, label_y, DIMMED);
-
-                    let t = (value.clamp(*min, *max) - min) as f32 / (max - min) as f32;
-                    let (left, width) = (pad as f32, (right - pad) as f32);
-                    let y = (r.top + track_dy) as f32;
-                    let (track, knob) = (4.0 * scale, 14.0 * scale);
-                    let top = y - track / 2.0;
-                    fill(pixmap, left, top, width, track, track / 2.0, white(50));
-                    fill(pixmap, left, top, width * t, track, track / 2.0, solid);
-                    let x = left + (width - knob) * t;
-                    fill(pixmap, x, y - knob / 2.0, knob, knob, knob / 2.0, solid);
-                    continue;
-                }
-                Row::Toggle { label, field, .. } => (*label, *field(&mut config)),
-                Row::Autostart => ("Iniciar con Windows", crate::autostart::is_enabled()),
-            };
-            text.draw(pixmap, Font::Text, label, pad, mid, color);
-            let (x, y) = (right as f32 - switch_w, mid as f32 - switch_h / 2.0);
-            let on = on && enabled;
-            let back = if on { solid } else { white(50) };
-            fill(pixmap, x, y, switch_w, switch_h, switch_h / 2.0, back);
-            let gap = 3.0 * scale;
-            let knob = switch_h - gap * 2.0;
-            let (x, color) = if on {
-                (x + switch_w - knob - gap, dark)
-            } else {
-                (x + gap, white(if enabled { 220 } else { 90 }))
-            };
-            fill(pixmap, x, y + gap, knob, knob, knob / 2.0, color);
+            let shown = format!("{value}{unit}");
+            let x = right - self.text.measure(Font::Text, &shown).0;
+            self.label(pixmap, &shown, x, mid, DIMMED);
+            let t = (value.clamp(min, max) - min) as f32 / (max - min) as f32;
+            let (left, end) = self.track();
+            let (left, width) = (left as f32, (end - left) as f32);
+            let (track, knob) = (4.0 * scale, 14.0 * scale);
+            let (y, round) = (mid as f32 - track / 2.0, track / 2.0);
+            fill(pixmap, left, y, width, track, round, white(50));
+            fill(pixmap, left, y, width * t, track, round, rgb(WHITE));
+            let (x, y) = (left + (width - knob) * t, mid as f32 - knob / 2.0);
+            fill(pixmap, x, y, knob, knob, knob / 2.0, rgb(WHITE));
+            return;
         }
-        self.dib.blit(&self.pixmap);
+        let (label, on) = match row {
+            Row::Title(label) => {
+                self.label(pixmap, label, pad, mid + self.px(4.0), DIMMED);
+                return;
+            }
+            Row::Choice {
+                label,
+                key,
+                options,
+            } => {
+                self.label(pixmap, label, pad, mid, ink);
+                let current = config.text(key);
+                for (i, (name, value)) in options.iter().enumerate() {
+                    let r = self.option_rect(index, i, options.len());
+                    let on = current.as_deref() == Some(*value);
+                    self.button(pixmap, &r, if on { rgb(WHITE) } else { white(24) });
+                    self.centered(pixmap, &r, name, if on { DARK } else { WHITE });
+                }
+                return;
+            }
+            Row::Colors {
+                label,
+                key,
+                options,
+            } => {
+                self.label(pixmap, label, pad, mid, ink);
+                let current = config.color(key);
+                for (i, value) in options.iter().enumerate() {
+                    let r = self.option_rect(index, i, options.len());
+                    let color = config::parse_color(value).unwrap_or_default();
+                    // A ring around the current one.
+                    let on = current == color;
+                    self.button(pixmap, &r, if on { rgb(WHITE) } else { white(60) });
+                    let ring = if on { 2.5 } else { 1.0 } * scale;
+                    let side = 2.0 * scale + ring;
+                    let (w, h) = ((r.right - r.left) as f32, (r.bottom - r.top) as f32);
+                    let (x, y) = (r.left as f32 + side, r.top as f32 + ring);
+                    let (w, h) = (w - side * 2.0, h - ring * 2.0);
+                    fill(pixmap, x, y, w, h, 6.0 * scale - ring, rgb(color));
+                }
+                return;
+            }
+            Row::Reset => {
+                self.label(pixmap, "Volver a los valores iniciales", pad, mid, ink);
+                let r = self.option_rect(index, 1, 2);
+                self.button(pixmap, &r, white(if self.confirm { 70 } else { 24 }));
+                let text = if self.confirm {
+                    "¿Seguro?"
+                } else {
+                    "Restablecer"
+                };
+                self.centered(pixmap, &r, text, WHITE);
+                return;
+            }
+            Row::Toggle { label, field, .. } => (*label, *field(config)),
+            Row::Autostart => ("Iniciar con Windows", crate::autostart::is_enabled()),
+            _ => return,
+        };
+        self.label(pixmap, label, pad, mid, ink);
+        let (w, h) = (34.0 * scale, 18.0 * scale);
+        let (x, y) = (right as f32 - w, mid as f32 - h / 2.0);
+        let on = on && enabled;
+        let back = if on { rgb(WHITE) } else { white(50) };
+        fill(pixmap, x, y, w, h, h / 2.0, back);
+        let gap = 3.0 * scale;
+        let knob = h - gap * 2.0;
+        let (x, color) = if on {
+            (x + w - knob - gap, rgb(DARK))
+        } else {
+            (x + gap, white(if enabled { 220 } else { 90 }))
+        };
+        fill(pixmap, x, y + gap, knob, knob, knob / 2.0, color);
+    }
+
+    fn draw_board(&self, pixmap: &mut Pixmap, board: &Board) {
+        let moving = match self.drag {
+            Some(Drag::Chip { module, from, at }) if from != at => Some((module, at)),
+            _ => None,
+        };
+        let target = moving.and_then(|(module, at)| self.target(module, at));
+        for (zone, (r, name)) in board.zones.iter().zip(ZONE_NAMES).enumerate() {
+            let over = target.is_some_and(|(z, _)| z == zone);
+            self.button(pixmap, r, white(if over { 30 } else { 12 }));
+            let mid = r.top + self.px(CAPTION_H) / 2;
+            self.label(pixmap, name, r.left + self.px(12.0), mid, DIMMED);
+        }
+        let mut position = 0;
+        let mut last_zone = 0;
+        for chip in &board.chips {
+            if chip.zone != last_zone {
+                (last_zone, position) = (chip.zone, 0);
+            }
+            let r = &chip.rect;
+            if moving.is_some_and(|(module, _)| module == chip.module) {
+                self.button(pixmap, r, white(10));
+                continue;
+            }
+            let hovered = moving.is_none() && self.active == Some(Spot::Chip(chip.module));
+            self.button(pixmap, r, white(if hovered { 60 } else { 36 }));
+            self.centered(pixmap, r, chip.module.label(), WHITE);
+            // Where it would be inserted.
+            let bar = 2.0 * self.scale;
+            let h = (r.bottom - r.top) as f32;
+            if target == Some((chip.zone, position)) {
+                let x = r.left as f32 - bar * 1.5;
+                fill(pixmap, x, r.top as f32, bar, h, bar / 2.0, rgb(WHITE));
+            } else if target == Some((chip.zone, position + 1))
+                && !board.chips.iter().any(|c| {
+                    c.zone == chip.zone
+                        && moving.is_none_or(|(module, _)| module != c.module)
+                        && (c.rect.top, c.rect.left) > (r.top, r.left)
+                })
+            {
+                let x = r.right as f32 + bar * 0.5;
+                fill(pixmap, x, r.top as f32, bar, h, bar / 2.0, rgb(WHITE));
+            }
+            position += 1;
+        }
+        if let Some((module, (x, y))) = moving {
+            let w = self.text.measure(Font::Text, module.label()).0 + self.px(20.0);
+            let h = self.px(CHIP_H);
+            let r = RECT {
+                left: x - w / 2,
+                top: y - h / 2,
+                right: x - w / 2 + w,
+                bottom: y - h / 2 + h,
+            };
+            self.button(pixmap, &r, rgb(WHITE));
+            self.centered(pixmap, &r, module.label(), DARK);
+        }
+    }
+}
+
+fn rgb([r, g, b]: [u8; 3]) -> Color {
+    Color::from_rgba8(r, g, b, 255)
+}
+
+fn white(alpha: u8) -> Color {
+    Color::from_rgba8(255, 255, 255, alpha)
+}
+
+fn fill(pixmap: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, radius: f32, color: Color) {
+    if let Some(rect) = Rect::from_xywh(x, y, w, h) {
+        fill_rounded(pixmap, rect, radius, color);
     }
 }
 
@@ -946,7 +1316,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     Some(Spot::Close) => close(),
                     Some(Spot::Tab(tab)) => settings.open_tab(tab),
                     Some(Spot::Row(index)) => settings.press_row(index, Some((x, y))),
-                    None => {}
+                    _ => {}
                 }
             }
             WM_CAPTURECHANGED => {
@@ -981,6 +1351,16 @@ mod tests {
         assert_eq!(value_at(0.5, 24, 96, 4), 60);
         assert_eq!(value_at(0.51, 24, 96, 4), 60);
         assert_eq!(value_at(2.0, 24, 96, 4), 96);
+    }
+
+    #[test]
+    fn colors_survive_the_round_trip() {
+        for color in BACKGROUNDS.iter().chain(INKS) {
+            let color = config::parse_color(color).unwrap();
+            assert_eq!(to_rgb(to_hsv(color)), color);
+        }
+        assert_eq!(to_rgb([120.0, 100.0, 100.0]), [0, 255, 0]);
+        assert_eq!(to_rgb([240.0, 50.0, 100.0]), [128, 128, 255]);
     }
 
     /// Otherwise the change would be written under a key nobody reads.
