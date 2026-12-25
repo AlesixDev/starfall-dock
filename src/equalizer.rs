@@ -53,13 +53,20 @@ static LEVELS: [AtomicU8; BANDS] = [const { AtomicU8::new(0) }; BANDS];
 static POSTED: AtomicBool = AtomicBool::new(false);
 
 pub fn start(hwnd: HWND) {
-    TARGET.store(hwnd.0 as isize, Ordering::Release);
+    aim(hwnd);
     let worker = WORKER.get_or_init(|| {
         let (tx, rx) = channel();
         std::thread::spawn(move || run(&rx));
         tx
     });
     let _ = worker.send(Command::Start);
+}
+
+fn aim(hwnd: HWND) {
+    if TARGET.swap(hwnd.0 as isize, Ordering::AcqRel) != hwnd.0 as isize {
+        // One sent to a window that was destroyed is never handled.
+        POSTED.store(false, Ordering::Release);
+    }
 }
 
 /// The bars fall on their own until they settle, and then the thread sleeps.
@@ -363,6 +370,16 @@ mod tests {
                 assert!((*level > 0.3) == (i == band), "{hz} Hz: {:?}", meter.levels);
             }
         }
+    }
+
+    #[test]
+    fn a_lost_notification_does_not_silence_the_next_window() {
+        aim(HWND(2 as *mut _));
+        POSTED.store(true, Ordering::Release);
+        aim(HWND(2 as *mut _));
+        assert!(POSTED.load(Ordering::Acquire));
+        aim(HWND(3 as *mut _));
+        assert!(!POSTED.load(Ordering::Acquire));
     }
 
     #[test]
