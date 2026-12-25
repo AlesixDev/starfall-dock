@@ -107,6 +107,7 @@ Click the dock icon in the tray, or choose **Ajustes…** in the dock menu, to c
 | `topbar_text_size` | `100` | Size of the text of the top bar, in % |
 | `dock_zoom` | `120` | Size of the icon under the mouse, from 100 to 200 % |
 | `dock_gap`, `dock_radius` | `8`, `12` | Space between icons and corners of the dock |
+| `dock_order` | `[]` | Order of the apps. Written when you drag an icon |
 | `dock_effect`, `topbar_effect` | `"none"` | What is seen through each bar: `"none"`, `"blur"` or `"acrylic"` |
 | `dock_color`, `topbar_color` | `"#18181c"` | Background colors |
 | `text_color` | `"#ebebf0"` | Text and icons of the top bar |

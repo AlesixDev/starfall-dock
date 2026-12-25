@@ -106,6 +106,10 @@ pub struct AppState {
     pub anim_timer: bool,
     pub tracking_mouse: bool,
     pub lbutton_down: bool,
+    /// Icon pressed and where, in case it gets dragged.
+    pub pressed: Option<(usize, f32)>,
+    /// The pressed icon is being moved to another place.
+    pub moving: bool,
     /// Something is being dragged over the dock.
     pub dragging: bool,
     /// One of our menus is open: the dock must not hide underneath it.
@@ -148,6 +152,8 @@ impl AppState {
             anim_timer: false,
             tracking_mouse: false,
             lbutton_down: false,
+            pressed: None,
+            moving: false,
             dragging: false,
             menu_open: false,
             pinned: false,

@@ -177,6 +177,8 @@ pub struct Config {
     /// Space between icons, at 96 DPI.
     pub dock_gap: u32,
     pub dock_radius: u32,
+    /// Apps in the order the user left them. The rest go after.
+    pub dock_order: Vec<String>,
     pub dock_effect: Effect,
     pub topbar_effect: Effect,
     /// Colors as `#rrggbb`.
@@ -216,6 +218,7 @@ impl Default for Config {
             dock_zoom: 120,
             dock_gap: 8,
             dock_radius: 12,
+            dock_order: Vec::new(),
             dock_effect: Effect::None,
             topbar_effect: Effect::None,
             dock_color: "#18181c".to_string(),

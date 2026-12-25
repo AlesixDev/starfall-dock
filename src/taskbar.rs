@@ -189,7 +189,42 @@ pub fn scan(cfg: &crate::config::Config) -> Vec<crate::DockItem> {
     if cfg.show_desktop {
         items.push(new_item(PinSource::ShowDesktop));
     }
+    sort(&mut items, &cfg.dock_order);
     items
+}
+
+/// Applies `dock_order`. What is not in it keeps its order, after the rest and
+/// before the built-in items.
+pub fn sort(items: &mut [crate::DockItem], order: &[String]) {
+    items.sort_by_cached_key(|item| {
+        let id = order_id(item);
+        let place = order.iter().position(|o| *o == id);
+        (item.source.is_builtin(), place.unwrap_or(usize::MAX))
+    });
+}
+
+/// `dock_order` after a move. The apps that are closed now are not in `shown`:
+/// each one stays after the one it had before.
+pub fn merge_order(old: &[String], shown: Vec<String>) -> Vec<String> {
+    let mut merged = shown;
+    for (i, id) in old.iter().enumerate() {
+        if !merged.contains(id) {
+            let before = old[..i].last();
+            let at = before.and_then(|b| merged.iter().position(|m| m == b));
+            merged.insert(at.map_or(0, |at| at + 1), id.clone());
+        }
+    }
+    merged
+}
+
+/// How an app is remembered in `dock_order`. Only the name of the file: many
+/// apps change folder with every update.
+pub fn order_id(item: &crate::DockItem) -> String {
+    let exe = || {
+        let path = item.source.fs_path()?;
+        Some(path.file_name()?.to_string_lossy().to_lowercase())
+    };
+    (item.aumid.clone().or_else(exe)).unwrap_or_else(|| item.display_name.clone())
 }
 
 pub fn new_item(source: PinSource) -> crate::DockItem {
@@ -728,9 +763,23 @@ pub fn reload(state: &mut AppState) {
     // Unpinned apps don't come from the scan: they are kept, and `refresh`
     // removes the one that was just pinned.
     old.retain(|i| i.source.is_app());
-    crate::apps::insert_apps(&mut state.items, old);
+    crate::apps::insert_apps(&mut state.items, old, &state.config.dock_order);
+    state.pressed = None;
 
     crate::icons::preload(state);
     crate::apps::refresh(state);
     state.dirty = true;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn closed_apps_keep_their_place() {
+        let list = |s: &str| s.chars().map(String::from).collect::<Vec<_>>();
+        assert_eq!(merge_order(&[], list("ab")), list("ab"));
+        assert_eq!(merge_order(&list("abc"), list("ca")), list("cab"));
+        assert_eq!(merge_order(&list("xyab"), list("ba")), list("xyba"));
+    }
 }

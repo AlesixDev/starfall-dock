@@ -268,7 +268,9 @@ pub fn refresh(state: &mut AppState) -> bool {
         .retain(|i| !i.source.is_app() || !i.windows.is_empty());
     let changed = !added.is_empty() || state.items.len() != before;
     if changed {
-        insert_apps(&mut state.items, added);
+        insert_apps(&mut state.items, added, &state.config.dock_order);
+        // The indices shifted.
+        state.pressed = None;
         crate::icons::preload(state);
         // The indices shifted: the tooltip would point at another item.
         state.tooltip.hovered = None;
@@ -278,13 +280,15 @@ pub fn refresh(state: &mut AppState) -> bool {
     changed
 }
 
-/// Unpinned apps go after the pins and before the built-in items.
-pub fn insert_apps(items: &mut Vec<DockItem>, apps: Vec<DockItem>) {
+/// Unpinned apps go after the pins and before the built-in items, unless the
+/// user gave them another place.
+pub fn insert_apps(items: &mut Vec<DockItem>, apps: Vec<DockItem>, order: &[String]) {
     let at = items
         .iter()
         .position(|i| i.source.is_builtin())
         .unwrap_or(items.len());
     items.splice(at..at, apps);
+    crate::taskbar::sort(items, order);
 }
 
 /// The AUMID is looked up in *all* items first: two installed web apps share
