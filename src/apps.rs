@@ -16,7 +16,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
     HWND_NOTOPMOST, HWND_TOPMOST, IsIconic, IsWindowVisible, PostMessageW, SC_CLOSE, SW_MINIMIZE,
     SW_RESTORE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow,
-    SetWindowPos, ShowWindow, ShowWindowAsync, WM_SYSCOMMAND, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
+    SetWindowPos, ShowWindowAsync, WM_SYSCOMMAND, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 use windows::core::{BOOL, PWSTR};
@@ -331,7 +331,7 @@ pub fn activate_or_toggle(windows: &[HWND]) -> bool {
         } else if windows.len() > 1 {
             bring_to_front(bottom);
         } else {
-            let _ = ShowWindow(top, SW_MINIMIZE);
+            let _ = ShowWindowAsync(top, SW_MINIMIZE);
         }
     }
     true
@@ -392,7 +392,8 @@ pub fn release_focus(closing: &[HWND]) {
 pub fn bring_to_front(hwnd: HWND) {
     unsafe {
         if IsIconic(hwnd).as_bool() {
-            let _ = ShowWindow(hwnd, SW_RESTORE);
+            // Without waiting: a hung app would hang the dock.
+            let _ = ShowWindowAsync(hwnd, SW_RESTORE);
         }
         // Windows may deny this because of the foreground lock, but we come
         // from a user click, which is precisely the case it allows.
