@@ -542,35 +542,57 @@ pub fn launch(source: &PinSource) {
 // Refreshing without polling
 // ---------------------------------------------------------------------------
 
+/// How many handles `Watch` may wait on.
+pub const MAX_WATCHES: usize = 3;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum WatchKind {
     Folder,
     Registry,
+    /// The folder of `config.toml`.
+    Config,
 }
 
-/// Two optional *wait handles* feeding the same `MsgWaitForMultipleObjectsEx`
-/// of the main loop: the dock reacts to pinning/unpinning without a single
-/// polling tick.
+/// Optional *wait handles* feeding the same `MsgWaitForMultipleObjectsEx`
+/// of the main loop: the dock reacts to pinning/unpinning and to edits of the
+/// config without a single polling tick.
 pub struct Watch {
     folder: Option<HANDLE>,
+    config: Option<HANDLE>,
     reg_key: Option<HKEY>,
     reg_event: Option<HANDLE>,
     handles: Vec<HANDLE>,
     kinds: Vec<WatchKind>,
 }
 
+fn watch_dir(dir: &Path) -> Option<HANDLE> {
+    let dir = wide(&dir.to_string_lossy());
+    unsafe {
+        FindFirstChangeNotificationW(
+            PCWSTR(dir.as_ptr()),
+            false,
+            FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE,
+        )
+    }
+    .ok()
+    .filter(|h| !h.is_invalid())
+}
+
+fn rearm_dir(handle: &mut Option<HANDLE>) {
+    if let Some(h) = *handle
+        && unsafe { FindNextChangeNotification(h) }.is_err()
+    {
+        unsafe {
+            let _ = FindCloseChangeNotification(h);
+        }
+        *handle = None;
+    }
+}
+
 impl Watch {
     pub fn new() -> Watch {
-        let folder = quick_launch_dir().and_then(|dir| unsafe {
-            let w = wide(&dir.to_string_lossy());
-            FindFirstChangeNotificationW(
-                PCWSTR(w.as_ptr()),
-                false,
-                FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE,
-            )
-            .ok()
-            .filter(|h| !h.is_invalid())
-        });
+        let folder = quick_launch_dir().and_then(|dir| watch_dir(&dir));
+        let config = crate::config::config_path().and_then(|path| watch_dir(path.parent()?));
 
         let (reg_key, reg_event) = unsafe {
             let mut hkey = HKEY::default();
@@ -597,10 +619,11 @@ impl Watch {
 
         let mut watch = Watch {
             folder,
+            config,
             reg_key,
             reg_event,
-            handles: Vec::with_capacity(2),
-            kinds: Vec::with_capacity(2),
+            handles: Vec::with_capacity(MAX_WATCHES),
+            kinds: Vec::with_capacity(MAX_WATCHES),
         };
         watch.arm_registry();
         watch.rebuild();
@@ -617,6 +640,10 @@ impl Watch {
         if let Some(h) = self.reg_event {
             self.handles.push(h);
             self.kinds.push(WatchKind::Registry);
+        }
+        if let Some(h) = self.config {
+            self.handles.push(h);
+            self.kinds.push(WatchKind::Config);
         }
     }
 
@@ -650,16 +677,8 @@ impl Watch {
 
     pub fn rearm(&mut self, kind: WatchKind) {
         match kind {
-            WatchKind::Folder => {
-                if let Some(h) = self.folder
-                    && unsafe { FindNextChangeNotification(h) }.is_err()
-                {
-                    unsafe {
-                        let _ = FindCloseChangeNotification(h);
-                    }
-                    self.folder = None;
-                }
-            }
+            WatchKind::Folder => rearm_dir(&mut self.folder),
+            WatchKind::Config => rearm_dir(&mut self.config),
             WatchKind::Registry => self.arm_registry(),
         }
         self.rebuild();
@@ -669,7 +688,10 @@ impl Watch {
 impl Drop for Watch {
     fn drop(&mut self) {
         unsafe {
-            if let Some(h) = self.folder.take() {
+            for h in [self.folder.take(), self.config.take()]
+                .into_iter()
+                .flatten()
+            {
                 let _ = FindCloseChangeNotification(h);
             }
             if let Some(h) = self.reg_event.take() {

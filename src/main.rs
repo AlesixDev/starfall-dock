@@ -251,13 +251,13 @@ fn main() {
     unsafe { OleUninitialize() };
 }
 
-/// A single wait point for messages *and* for the pin watch handles. `WM_TIMER`
+/// A single wait point for messages *and* for the watch handles. `WM_TIMER`
 /// (animation, tooltip, autohide, process scan) comes in through the same door
 /// as everything else, so neither a background thread nor polling is needed.
 fn run_message_loop(state: *mut AppState) {
-    // There are at most two watches (`.lnk` folder + registry), so they fit in
-    // a fixed buffer and waiting allocates nothing per iteration.
-    let mut handles = [HANDLE::default(); 2];
+    // The watches fit in a fixed buffer, so waiting allocates nothing per
+    // iteration.
+    let mut handles = [HANDLE::default(); taskbar::MAX_WATCHES];
 
     loop {
         // SAFETY: short borrow, ended before dispatching any message.
@@ -292,12 +292,17 @@ fn run_message_loop(state: *mut AppState) {
         // SAFETY: same as above, nothing here dispatches messages.
         let kind = unsafe { (*state).pin_watch.kind_at(index) };
         match kind {
+            Some(taskbar::WatchKind::Config) => unsafe {
+                let app = &mut *state;
+                window::config_changed(app);
+                app.pin_watch.rearm(taskbar::WatchKind::Config);
+            },
             Some(kind) => unsafe {
                 util::dbg_log!(
                     "watch disparado: {}",
                     match kind {
                         taskbar::WatchKind::Folder => "carpeta .lnk",
-                        taskbar::WatchKind::Registry => "registro Taskband",
+                        _ => "registro Taskband",
                     }
                 );
                 let app = &mut *state;

@@ -30,6 +30,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::PCWSTR;
 
 use crate::appbar::WM_APP_APPBAR;
+use crate::config::Config;
 use crate::render::{Metrics, REVEAL_PX};
 use crate::taskbar::PinSource;
 use crate::util::{pack, set_z, unpack_point, wide};
@@ -47,6 +48,7 @@ const TIMER_AUTOHIDE: usize = 3;
 const TIMER_PROCS: usize = 4;
 const TIMER_WINDOWS: usize = 5;
 const TIMER_DRAG: usize = 6;
+const TIMER_CONFIG: usize = 7;
 
 /// ~60fps. `SetTimer` has a minimum of ~10ms and is not deterministic under
 /// load, so there is no point in aiming higher.
@@ -60,6 +62,9 @@ const PROC_SCAN_MS: u32 = 2_000;
 /// Groups bursts from the shell hook and gives a new window time to finish
 /// initializing.
 const WINDOWS_DEBOUNCE_MS: u32 = 100;
+
+/// Editors save in several steps: wait until they finish.
+const CONFIG_DEBOUNCE_MS: u32 = 150;
 
 const CLASS_NAME: &str = "StarfallDockWindow";
 
@@ -589,6 +594,55 @@ fn set_autohide(state: &mut AppState, on: bool) {
     present(state);
 }
 
+/// Something changed in the config folder.
+pub fn config_changed(state: &AppState) {
+    unsafe { SetTimer(Some(state.hwnd), TIMER_CONFIG, CONFIG_DEBOUNCE_MS, None) };
+}
+
+/// Applies an edited config without restarting.
+fn apply_config(state: &mut AppState, next: Config) {
+    if next == state.config {
+        return;
+    }
+    crate::util::dbg_log!("config: {next:?}");
+    let reserved = should_reserve(state);
+    let autohide = next.autohide;
+    // `set_autohide` needs to see the old value.
+    let next = Config {
+        autohide: state.config.autohide,
+        ..next
+    };
+    let old = std::mem::replace(&mut state.config, next);
+
+    if reserved && !should_reserve(state) {
+        // Registering again releases the reserved strip.
+        crate::appbar::unregister(state);
+        crate::appbar::register(state);
+    }
+    if state.config.hide_taskbar != old.hide_taskbar {
+        if state.config.hide_taskbar {
+            crate::winbar::hide();
+        } else {
+            crate::winbar::restore();
+        }
+    }
+    if !state.config.show_topbar {
+        crate::topbar::close();
+    } else if crate::topbar::is_open() {
+        crate::topbar::configure(state.config.tooltip_delay());
+    } else {
+        crate::topbar::open(state.hwnd, state.config.tooltip_delay());
+    }
+    if (state.config.show_trash, state.config.show_desktop) != (old.show_trash, old.show_desktop) {
+        crate::taskbar::reload(state);
+    }
+    if autohide != old.autohide {
+        set_autohide(state, autohide);
+    }
+    relayout_window(state);
+    present(state);
+}
+
 /// Runs a menu while keeping the dock in view.
 ///
 /// # Safety
@@ -792,6 +846,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 let _ = KillTimer(Some(hwnd), TIMER_TOOLTIP);
                 let _ = KillTimer(Some(hwnd), TIMER_AUTOHIDE);
                 let _ = KillTimer(Some(hwnd), TIMER_DRAG);
+                let _ = KillTimer(Some(hwnd), TIMER_CONFIG);
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 PostQuitMessage(0);
                 LRESULT(0)
@@ -1147,6 +1202,18 @@ fn on_timer(state: &mut AppState, id: usize) {
                 } else {
                     crate::apps::raise(&item.windows);
                 }
+            }
+        }
+        TIMER_CONFIG => {
+            // It stays armed and tries again once the menu closes.
+            if state.menu_open {
+                return;
+            }
+            unsafe {
+                let _ = KillTimer(Some(state.hwnd), TIMER_CONFIG);
+            }
+            if let Some(config) = crate::config::read() {
+                apply_config(state, config);
             }
         }
         TIMER_PROCS | TIMER_WINDOWS => {

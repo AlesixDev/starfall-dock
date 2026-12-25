@@ -81,7 +81,7 @@ cargo run --release
 
 ## <img src=".github/icons/sliders-horizontal.svg" width="20" height="20" alt="" /> Configuration
 
-The main switches are in the dock menu. Everything else lives in `%APPDATA%\starfall-dock\config.toml`, created on first launch and read at startup.
+The main switches are in the dock menu. Everything else lives in `%APPDATA%\starfall-dock\config.toml`, created on first launch. Changes apply as soon as you save the file.
 
 | Key | Default | What it does |
 |---|---|---|

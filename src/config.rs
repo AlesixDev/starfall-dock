@@ -55,6 +55,12 @@ pub fn config_path() -> Option<PathBuf> {
     )
 }
 
+/// `None` if the file cannot be read or is not valid TOML, for instance because
+/// an editor is halfway through saving it.
+pub fn read() -> Option<Config> {
+    parse(&std::fs::read_to_string(config_path()?).ok()?)
+}
+
 pub fn load() -> Config {
     let Some(path) = config_path() else {
         return Config::default();

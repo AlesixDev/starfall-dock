@@ -229,6 +229,16 @@ pub fn open(dock: HWND, tooltip_delay: u32) {
     tray::start();
 }
 
+/// Applies the settings that can change while it is open.
+pub fn configure(tooltip_delay: u32) {
+    let ptr = unsafe { GetWindowLongPtrW(BAR.get(), GWLP_USERDATA) } as *mut Topbar;
+    // SAFETY: same thread and same pointer the `WndProc` uses; it is null when
+    // the topbar is closed.
+    if let Some(bar) = unsafe { ptr.as_mut() } {
+        bar.tooltip_delay = tooltip_delay;
+    }
+}
+
 pub fn close() {
     tray::stop();
     media::stop();
