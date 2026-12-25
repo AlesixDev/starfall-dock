@@ -121,9 +121,16 @@ fn animate(inbox: &Receiver<Command>, meter: &mut Meter) {
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
         }
-        let heard = capture
-            .as_ref()
-            .is_some_and(|c| c.drain(&mut meter.samples).unwrap_or(false));
+        let heard = match capture.as_ref().map(|c| c.drain(&mut meter.samples)) {
+            Some(Ok(heard)) => heard,
+            // It stops working for good when the format of the device changes:
+            // the next check opens it again.
+            Some(Err(_)) => {
+                capture = None;
+                false
+            }
+            None => false,
+        };
         // With nothing playing Windows delivers no data: don't keep measuring
         // the last samples.
         if stopping || !heard {
