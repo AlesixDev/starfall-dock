@@ -8,6 +8,7 @@ mod backdrop;
 mod config;
 mod drag;
 mod equalizer;
+mod games;
 mod highlight;
 mod icons;
 mod media;
@@ -122,6 +123,8 @@ pub struct AppState {
     /// A fullscreen app asked for the front: while it lasts, the dock gives up
     /// topmost so as not to cover it.
     pub fullscreen_app: bool,
+    /// Window of the game being played: the dock and the topbar are not shown.
+    pub game: Option<HWND>,
     /// Keeps `ABM_SETPOS` → `WM_SETTINGCHANGE` → `relayout_window` from
     /// recursing.
     pub relayout_guard: bool,
@@ -159,6 +162,7 @@ impl AppState {
             pinned: false,
             appbar_registered: false,
             fullscreen_app: false,
+            game: None,
             relayout_guard: false,
         })
     }

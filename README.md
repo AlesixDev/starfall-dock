@@ -88,6 +88,8 @@ Click the dock icon in the tray, or choose **Ajustes…** in the dock menu, to c
 | `autohide` | `true` | Hide the dock when it is not in use |
 | `show_topbar` | `true` | Show the top bar |
 | `hide_taskbar` | `true` | Hide the Windows taskbar while the dock runs |
+| `hide_in_games` | `true` | Hide the dock and the top bar while a game is the active window, even if it is not fullscreen. Games are recognized by the list Windows keeps and by the folders of the stores |
+| `games`, `not_games` | `[]` | Executables (`"game.exe"`) to correct what is detected. Written from the menu of the icon |
 | `reserve_space` | `true` | Keep maximized windows from covering the dock. Only applies with `autohide` off |
 | `show_trash` | `true` | Show the Recycle Bin |
 | `show_desktop` | `true` | Show the Show desktop button |

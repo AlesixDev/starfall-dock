@@ -4,7 +4,7 @@ use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, S
 use windows::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
     CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, HBITMAP,
-    HDC, HGDIOBJ, ReleaseDC, SelectObject,
+    HDC, HGDIOBJ, MONITOR_DEFAULTTONEAREST, MonitorFromWindow, ReleaseDC, SelectObject,
 };
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::{
@@ -19,15 +19,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW,
     DeregisterShellHookWindow, DestroyWindow, GWLP_USERDATA, GetCursorPos, GetForegroundWindow,
     GetWindowLongPtrW, HSHELL_HIGHBIT, HSHELL_WINDOWACTIVATED, HSHELL_WINDOWCREATED,
-    HSHELL_WINDOWDESTROYED, HWND_BOTTOM, HWND_TOPMOST, IDC_ARROW, KillTimer, LoadCursorW,
-    PostQuitMessage, RegisterClassW, RegisterShellHookWindow, RegisterWindowMessageW,
-    SPI_GETWORKAREA, SPI_SETWORKAREA, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, ULW_ALPHA,
-    UPDATELAYEREDWINDOWINFO, UpdateLayeredWindow, UpdateLayeredWindowIndirect, WM_APP,
-    WM_CAPTURECHANGED, WM_COMMAND, WM_DESTROY, WM_DPICHANGED, WM_ENDSESSION, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCREATE, WM_NCDESTROY, WM_RBUTTONUP, WM_SETTINGCHANGE,
-    WM_TIMER, WM_WINDOWPOSCHANGED, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP, WindowFromPoint,
+    HSHELL_WINDOWDESTROYED, HWND_BOTTOM, HWND_TOPMOST, IDC_ARROW, IsIconic, IsWindowVisible,
+    KillTimer, LoadCursorW, PostQuitMessage, RegisterClassW, RegisterShellHookWindow,
+    RegisterWindowMessageW, SPI_GETWORKAREA, SPI_SETWORKAREA, SW_HIDE, SW_SHOWNOACTIVATE,
+    SWP_NOACTIVATE, SWP_NOZORDER, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    SystemParametersInfoW, ULW_ALPHA, UPDATELAYEREDWINDOWINFO, UpdateLayeredWindow,
+    UpdateLayeredWindowIndirect, WM_APP, WM_CAPTURECHANGED, WM_COMMAND, WM_DESTROY, WM_DPICHANGED,
+    WM_ENDSESSION, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCREATE, WM_NCDESTROY,
+    WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WM_WINDOWPOSCHANGED, WNDCLASSW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WindowFromPoint,
 };
 use windows::core::PCWSTR;
 
@@ -435,12 +435,15 @@ pub fn present(state: &mut AppState) {
 
 /// Moves the background effect to where the bar is now.
 fn sync_backdrop(state: &mut AppState) {
-    let bar = state.bar.filter(|_| !state.fullscreen_app).map(|r| RECT {
-        left: state.win_x + r.left().round() as i32,
-        top: state.win_y + r.top().round() as i32,
-        right: state.win_x + r.right().round() as i32,
-        bottom: state.win_y + r.bottom().round() as i32,
-    });
+    let bar = state
+        .bar
+        .filter(|_| !state.fullscreen_app && state.game.is_none())
+        .map(|r| RECT {
+            left: state.win_x + r.left().round() as i32,
+            top: state.win_y + r.top().round() as i32,
+            right: state.win_x + r.right().round() as i32,
+            bottom: state.win_y + r.bottom().round() as i32,
+        });
     let effect = state.config.dock_effect;
     state.backdrop.update(
         state.hwnd,
@@ -448,6 +451,46 @@ fn sync_backdrop(state: &mut AppState) {
         bar.as_slice(),
         state.config.dock_radius > 0,
     );
+}
+
+/// Hides the dock and the topbar while a game is the active window. Fullscreen
+/// ones are announced by the shell, but not those in a window.
+fn sync_game(state: &mut AppState) {
+    let window = unsafe { GetForegroundWindow() };
+    // There is none for a moment when switching windows.
+    if window.is_invalid() {
+        return;
+    }
+    let here = |window: HWND| unsafe {
+        MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST)
+            == MonitorFromWindow(state.hwnd, MONITOR_DEFAULTTONEAREST)
+    };
+    let is_game = |window: HWND| {
+        crate::apps::window_exe(window)
+            .is_some_and(|exe| crate::games::is_game(&exe, &state.config))
+    };
+    let window = if here(window) {
+        Some(window)
+    } else {
+        // Using another monitor does not take the game off this one.
+        state.game.filter(|&game| {
+            here(game) && unsafe { IsWindowVisible(game).as_bool() && !IsIconic(game).as_bool() }
+        })
+    };
+    let game = window.filter(|&w| state.config.hide_in_games && is_game(w));
+    let in_game = game.is_some();
+    crate::topbar::set_hidden(in_game);
+    if std::mem::replace(&mut state.game, game).is_some() == in_game {
+        return;
+    }
+    if in_game {
+        cancel_tooltip(state);
+    }
+    let show = if in_game { SW_HIDE } else { SW_SHOWNOACTIVATE };
+    unsafe {
+        let _ = ShowWindow(state.hwnd, show);
+    }
+    sync_backdrop(state);
 }
 
 /// On top of everything, unless there is a fullscreen app.
@@ -1031,6 +1074,7 @@ unsafe fn run_item_menu(ptr: *mut AppState, index: usize) {
     const REVEAL: usize = 3;
     const CLOSE: usize = 4;
     const EMPTY_TRASH: usize = 5;
+    const GAME: usize = 6;
     const FIRST_WINDOW: usize = 100;
 
     // Copies: the list may change while the menu is open.
@@ -1051,6 +1095,13 @@ unsafe fn run_item_menu(ptr: *mut AppState, index: usize) {
             anchor,
         )
     };
+
+    // Only open apps say for sure which executable they are.
+    let game = windows
+        .first()
+        .and_then(|&window| crate::apps::window_exe(window))
+        .zip(config(hwnd).filter(|c| c.hide_in_games))
+        .map(|(exe, config)| (crate::games::is_game(&exe, &config), exe));
 
     let mut entries = Vec::new();
     if source == PinSource::Trash {
@@ -1078,6 +1129,10 @@ unsafe fn run_item_menu(ptr: *mut AppState, index: usize) {
                 entries.push(MenuEntry::item(REVEAL, "Abrir ubicación del archivo"));
             }
         }
+        if let Some((is_game, _)) = game {
+            let label = "Es un juego: ocultar el dock y la barra";
+            entries.push(MenuEntry::check(GAME, label, is_game));
+        }
         if !windows.is_empty() {
             entries.push(MenuEntry::Separator);
             entries.push(MenuEntry::item(
@@ -1103,6 +1158,16 @@ unsafe fn run_item_menu(ptr: *mut AppState, index: usize) {
         Some(CLOSE) => {
             crate::apps::release_focus(&windows);
             windows.iter().copied().for_each(crate::apps::close);
+        }
+        Some(GAME) => {
+            if let (Some((is_game, exe)), Some(mut config)) = (game, config(hwnd)) {
+                crate::games::mark(&exe, !is_game, &mut config);
+                for (key, list) in [("games", &config.games), ("not_games", &config.not_games)] {
+                    let names: toml_edit::Value = list.iter().map(String::as_str).collect();
+                    crate::config::save(key, names);
+                }
+                change_config(hwnd, config);
+            }
         }
         Some(EMPTY_TRASH) => crate::shell::empty_recycle_bin(hwnd),
         Some(id) => {
@@ -1390,6 +1455,7 @@ fn on_timer(state: &mut AppState, id: usize) {
             if crate::apps::refresh(state) {
                 relayout_window(state);
             }
+            sync_game(state);
             present(state);
         }
         _ => {}

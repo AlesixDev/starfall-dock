@@ -147,6 +147,11 @@ pub struct Config {
     pub reserve_space: bool,
     /// Hide the Windows taskbar while the dock is running.
     pub hide_taskbar: bool,
+    /// Hide everything while a game is the active window, even in a window.
+    pub hide_in_games: bool,
+    /// Executables that are games, or are not, whatever is detected.
+    pub games: Vec<String>,
+    pub not_games: Vec<String>,
     /// Top bar with clock, tray and system status.
     pub show_topbar: bool,
     /// How solid the background of each bar is, from 0 to 100.
@@ -200,6 +205,9 @@ impl Default for Config {
             icon_size: 40,
             reserve_space: true,
             hide_taskbar: true,
+            hide_in_games: true,
+            games: Vec::new(),
+            not_games: Vec::new(),
             show_topbar: true,
             dock_opacity: 78,
             topbar_opacity: 78,

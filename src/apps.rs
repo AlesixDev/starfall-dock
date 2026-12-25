@@ -201,6 +201,12 @@ fn is_app_window(hwnd: HWND) -> bool {
     }
 }
 
+pub fn window_exe(hwnd: HWND) -> Option<PathBuf> {
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    process_identity(pid).1
+}
+
 /// Title of the active window; `None` if it is not an app. `Err` while it is one
 /// of ours, which should not count.
 pub fn active_title() -> Result<Option<String>, ()> {

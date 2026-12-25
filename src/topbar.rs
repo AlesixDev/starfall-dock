@@ -12,10 +12,10 @@ use windows::Win32::UI::Shell::{ABE_TOP, ABN_FULLSCREENAPP, ABN_POSCHANGED};
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetCursorPos,
     GetForegroundWindow, GetWindowLongPtrW, HWND_BOTTOM, HWND_TOPMOST, IDC_ARROW, KillTimer,
-    LoadCursorW, PostMessageW, RegisterClassW, SW_SHOWNOACTIVATE, SetTimer, SetWindowLongPtrW,
-    ShowWindow, WM_APP, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NCDESTROY, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
+    LoadCursorW, PostMessageW, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SetTimer,
+    SetWindowLongPtrW, ShowWindow, WM_APP, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NCDESTROY, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::PCWSTR;
@@ -140,6 +140,8 @@ struct Topbar {
     tooltip: bool,
     tracking: bool,
     fullscreen: bool,
+    /// A game is the active window.
+    hidden: bool,
     registered: bool,
     /// `ABM_SETPOS` may send us back an `ABN_POSCHANGED`.
     laying_out: bool,
@@ -216,6 +218,7 @@ pub fn open(dock: HWND, config: &Config) {
             tooltip: false,
             tracking: false,
             fullscreen: false,
+            hidden: false,
             registered: appbar::add(hwnd, ABE_TOP),
             laying_out: false,
         });
@@ -257,6 +260,30 @@ pub fn configure(config: &Config) {
             bar.redraw();
         }
     }
+}
+
+/// Takes the bar off the screen without closing it: the space it reserves stays,
+/// so that no window changes size when entering or leaving a game.
+pub fn set_hidden(hidden: bool) {
+    let ptr = unsafe { GetWindowLongPtrW(BAR.get(), GWLP_USERDATA) } as *mut Topbar;
+    // SAFETY: same as in `configure`.
+    let Some(bar) = (unsafe { ptr.as_mut() }) else {
+        return;
+    };
+    if bar.hidden == hidden {
+        return;
+    }
+    bar.hidden = hidden;
+    if hidden {
+        bar.hide_tooltip();
+        bar.close_panel();
+    }
+    let show = if hidden { SW_HIDE } else { SW_SHOWNOACTIVATE };
+    unsafe {
+        let _ = ShowWindow(bar.hwnd, show);
+    }
+    bar.sync_backdrop();
+    bar.sync_equalizer();
 }
 
 /// Another window was activated: its title must not wait for the next tick.
@@ -613,7 +640,11 @@ impl Topbar {
     /// Measures only while there is something to see.
     fn sync_equalizer(&self) {
         let shown = self.config.zone_of(Module::Media).is_some();
-        if shown && self.track.as_ref().is_some_and(|t| t.playing) && !self.fullscreen {
+        if shown
+            && self.track.as_ref().is_some_and(|t| t.playing)
+            && !self.fullscreen
+            && !self.hidden
+        {
             equalizer::start(self.hwnd);
         } else {
             equalizer::stop();
@@ -1086,7 +1117,7 @@ impl Topbar {
     /// Moves the background effect to where the bar is now.
     fn sync_backdrop(&mut self) {
         let mut shapes = self.shapes();
-        if self.fullscreen {
+        if self.fullscreen || self.hidden {
             shapes.clear();
         }
         for shape in &mut shapes {

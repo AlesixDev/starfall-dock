@@ -340,6 +340,11 @@ static TABS: [(&str, &[Row]); 5] = [
                 key: "hide_taskbar",
                 field: |c| &mut c.hide_taskbar,
             },
+            Row::Toggle {
+                label: "Ocultar el dock y la barra en los juegos",
+                key: "hide_in_games",
+                field: |c| &mut c.hide_in_games,
+            },
             Row::Autostart,
             Row::Reset,
         ],
