@@ -172,21 +172,7 @@ fn run(owner: HWND, entries: &[MenuEntry], place: Place, previous: HWND) -> Opti
         )
         .ok()?;
 
-        let corners = DWMWCP_ROUND;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_WINDOW_CORNER_PREFERENCE,
-            (&raw const corners).cast(),
-            size_of_val(&corners) as u32,
-        );
-        let border = 0x004E_4646u32;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_BORDER_COLOR,
-            (&raw const border).cast(),
-            size_of_val(&border) as u32,
-        );
-        menu.acrylic = enable_acrylic(hwnd);
+        menu.acrylic = decorate(hwnd);
         menu.draw();
 
         // Raw pointer rather than `&mut`: the `WndProc` accesses the same state
@@ -237,6 +223,28 @@ fn run(owner: HWND, entries: &[MenuEntry], place: Place, previous: HWND) -> Opti
         let _ = DestroyWindow(hwnd);
         chosen
     }
+}
+
+/// Rounded corners, border and acrylic background. `false` if the latter is not
+/// available.
+pub fn decorate(hwnd: HWND) -> bool {
+    unsafe {
+        let corners = DWMWCP_ROUND;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&raw const corners).cast(),
+            size_of_val(&corners) as u32,
+        );
+        let border = 0x004E_4646u32;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            (&raw const border).cast(),
+            size_of_val(&border) as u32,
+        );
+    }
+    enable_acrylic(hwnd)
 }
 
 /// Acrylic blur tinted with the black of the bars. The function is
@@ -540,7 +548,7 @@ impl<'a> Menu<'a> {
 }
 
 /// Next selectable entry in direction `by`, wrapping around.
-fn step(
+pub fn step(
     from: Option<usize>,
     by: isize,
     len: usize,

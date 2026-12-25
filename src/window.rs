@@ -553,7 +553,7 @@ fn start_hide_delay(state: &mut AppState) {
     }
     // Don't hide with a tooltip showing or a click in progress: the user is
     // clearly interacting.
-    if state.tooltip.visible || state.lbutton_down || state.menu_open {
+    if state.tooltip.visible || state.lbutton_down || state.menu_open || state.pinned {
         return;
     }
     // Already hidden or on its way.
@@ -594,6 +594,40 @@ fn set_autohide(state: &mut AppState, on: bool) {
     present(state);
 }
 
+/// State of the dock window; `None` before it exists and after it is destroyed.
+///
+/// # Safety
+/// Only from the UI thread, and without another borrow of the state alive.
+unsafe fn state_of<'a>(dock: HWND) -> Option<&'a mut AppState> {
+    unsafe { (GetWindowLongPtrW(dock, GWLP_USERDATA) as *mut AppState).as_mut() }
+}
+
+pub fn config(dock: HWND) -> Option<Config> {
+    // SAFETY: called from the settings `WndProc`; the borrow ends here.
+    unsafe { state_of(dock) }.map(|state| state.config.clone())
+}
+
+/// A change made in the settings.
+pub fn change_config(dock: HWND, next: Config) {
+    // SAFETY: called from the settings `WndProc`.
+    if let Some(state) = unsafe { state_of(dock) } {
+        apply_config(state, next);
+    }
+}
+
+/// Keeps the dock in view, or lets it hide again.
+pub fn set_pinned(dock: HWND, pinned: bool) {
+    // SAFETY: called when the settings open and close.
+    if let Some(state) = unsafe { state_of(dock) } {
+        state.pinned = pinned;
+        if pinned {
+            cancel_hide(state);
+        } else {
+            start_hide_delay(state);
+        }
+    }
+}
+
 /// Something changed in the config folder.
 pub fn config_changed(state: &AppState) {
     unsafe { SetTimer(Some(state.hwnd), TIMER_CONFIG, CONFIG_DEBOUNCE_MS, None) };
@@ -605,6 +639,21 @@ fn apply_config(state: &mut AppState, next: Config) {
         return;
     }
     crate::util::dbg_log!("config: {next:?}");
+    crate::settings::refresh();
+    let only_colors = next
+        == Config {
+            dock_opacity: next.dock_opacity,
+            topbar_opacity: next.topbar_opacity,
+            ..state.config.clone()
+        };
+    if only_colors {
+        // Dragging the slider: no need to negotiate the space again.
+        state.config = next;
+        crate::topbar::configure(&state.config);
+        state.dirty = true;
+        present(state);
+        return;
+    }
     let reserved = should_reserve(state);
     let autohide = next.autohide;
     // `set_autohide` needs to see the old value.
@@ -629,9 +678,9 @@ fn apply_config(state: &mut AppState, next: Config) {
     if !state.config.show_topbar {
         crate::topbar::close();
     } else if crate::topbar::is_open() {
-        crate::topbar::configure(state.config.tooltip_delay());
+        crate::topbar::configure(&state.config);
     } else {
-        crate::topbar::open(state.hwnd, state.config.tooltip_delay());
+        crate::topbar::open(state.hwnd, &state.config);
     }
     if (state.config.show_trash, state.config.show_desktop) != (old.show_trash, old.show_desktop) {
         crate::taskbar::reload(state);
@@ -640,6 +689,7 @@ fn apply_config(state: &mut AppState, next: Config) {
         set_autohide(state, autohide);
     }
     relayout_window(state);
+    state.dirty = true;
     present(state);
 }
 
@@ -697,6 +747,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             // It may be the one `tray` broadcasts, with the same Explorer as
             // before.
             if !crate::winbar::explorer_changed() {
+                // Our own icon goes in the topbar panel like any other.
+                crate::shell::add_tray_icon(hwnd);
                 return LRESULT(0);
             }
             crate::topbar::explorer_restarted();
@@ -752,8 +804,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             WM_APP_TRAYICON => {
                 let event = (lparam.0 & 0xFFFF) as u32;
-                if event == WM_RBUTTONUP || event == WM_LBUTTONUP {
-                    run_menu(ptr);
+                match event {
+                    WM_LBUTTONUP => crate::settings::open(hwnd),
+                    WM_RBUTTONUP => run_menu(ptr),
+                    _ => {}
                 }
                 LRESULT(0)
             }
@@ -831,6 +885,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 // `ABM_REMOVE` while the window still exists. If the shell does
                 // not get this, it leaves the work area shrunk until Explorer
                 // restarts: a dead strip on the screen.
+                crate::settings::close();
                 crate::drag::unregister(hwnd);
                 crate::topbar::close();
                 crate::appbar::unregister(state);
@@ -874,10 +929,11 @@ unsafe fn run_menu(ptr: *mut AppState) {
             Some(crate::shell::MENU_EXIT) => {
                 let _ = DestroyWindow(hwnd);
             }
+            Some(crate::shell::MENU_SETTINGS) => crate::settings::open(hwnd),
             Some(crate::shell::MENU_TOGGLE_TOPBAR) => {
                 let show = !crate::topbar::is_open();
                 if show {
-                    crate::topbar::open(hwnd, (*ptr).config.tooltip_delay());
+                    crate::topbar::open(hwnd, &(*ptr).config);
                 } else {
                     crate::topbar::close();
                 }
@@ -905,6 +961,7 @@ unsafe fn run_menu(ptr: *mut AppState) {
             }
             _ => {}
         }
+        crate::settings::refresh();
         // The toggles open nothing that takes focus: it has to be given back.
         if GetForegroundWindow() == hwnd {
             crate::apps::release_focus(&[]);

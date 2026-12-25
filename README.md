@@ -81,7 +81,7 @@ cargo run --release
 
 ## <img src=".github/icons/sliders-horizontal.svg" width="20" height="20" alt="" /> Configuration
 
-The main switches are in the dock menu. Everything else lives in `%APPDATA%\starfall-dock\config.toml`, created on first launch. Changes apply as soon as you save the file.
+Click the dock icon in the tray, or choose **Ajustes…** in the dock menu, to change the size, the opacity and everything else while you see the result. The settings live in `%APPDATA%\starfall-dock\config.toml`, created on first launch. Changes apply as soon as you save the file.
 
 | Key | Default | What it does |
 |---|---|---|
@@ -92,6 +92,8 @@ The main switches are in the dock menu. Everything else lives in `%APPDATA%\star
 | `show_trash` | `true` | Show the Recycle Bin |
 | `show_desktop` | `true` | Show the Show desktop button |
 | `icon_size` | `40` | Icon size at 100% scaling, from 16 to 256 |
+| `dock_opacity` | `78` | How solid the background of the dock is, from 0 (transparent) to 100 |
+| `topbar_opacity` | `78` | The same for the top bar |
 | `tooltip_delay_ms` | `500` | Delay before a tooltip appears, up to 5000 |
 
 ## <img src=".github/icons/life-buoy.svg" width="20" height="20" alt="" /> Troubleshooting

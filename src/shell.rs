@@ -2,6 +2,7 @@
 
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::{CLSCTX_SERVER, CoCreateInstance};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
     IShellDispatch4, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
     SHEmptyRecycleBinW, Shell, Shell_NotifyIconW,
@@ -18,6 +19,7 @@ pub const MENU_TOGGLE_TASKBAR: usize = 1002;
 pub const MENU_TOGGLE_TOPBAR: usize = 1003;
 pub const MENU_TOGGLE_AUTOHIDE: usize = 1004;
 pub const MENU_TOGGLE_AUTOSTART: usize = 1005;
+pub const MENU_SETTINGS: usize = 1006;
 
 pub fn add_tray_icon(hwnd: HWND) {
     unsafe {
@@ -29,7 +31,10 @@ pub fn add_tray_icon(hwnd: HWND) {
             uCallbackMessage: crate::window::WM_APP_TRAYICON,
             ..Default::default()
         };
-        if let Ok(icon) = LoadIconW(None, IDI_APPLICATION) {
+        // `build.rs` embeds the logo as resource 1.
+        let logo = GetModuleHandleW(None)
+            .and_then(|exe| LoadIconW(Some(exe.into()), PCWSTR(std::ptr::without_provenance(1))));
+        if let Ok(icon) = logo.or_else(|_| LoadIconW(None, IDI_APPLICATION)) {
             data.hIcon = icon;
         }
         let tip = wide("starfall-dock");
@@ -82,6 +87,7 @@ pub fn show_dock_menu(hwnd: HWND, autohide: bool) -> Option<usize> {
                 crate::autostart::is_enabled(),
             ),
             MenuEntry::Separator,
+            MenuEntry::item(MENU_SETTINGS, "Ajustes…"),
             MenuEntry::item(MENU_EXIT, "Salir"),
         ],
         None,

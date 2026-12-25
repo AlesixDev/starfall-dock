@@ -17,6 +17,9 @@ pub struct Config {
     pub hide_taskbar: bool,
     /// Top bar with clock, tray and system status.
     pub show_topbar: bool,
+    /// How solid the background of each bar is, from 0 to 100.
+    pub dock_opacity: u32,
+    pub topbar_opacity: u32,
 }
 
 impl Default for Config {
@@ -30,6 +33,8 @@ impl Default for Config {
             reserve_space: true,
             hide_taskbar: true,
             show_topbar: true,
+            dock_opacity: 78,
+            topbar_opacity: 78,
         }
     }
 }
@@ -44,6 +49,12 @@ impl Config {
     pub fn tooltip_delay(&self) -> u32 {
         self.tooltip_delay_ms.clamp(0, 5_000)
     }
+}
+
+/// Percentage to alpha. Never 0: Windows lets the mouse through where a layered
+/// window is fully transparent.
+pub fn alpha(opacity: u32) -> u8 {
+    ((opacity.min(100) * 255 + 50) / 100).max(1) as u8
 }
 
 pub fn config_path() -> Option<PathBuf> {
@@ -85,7 +96,7 @@ pub fn load() -> Config {
 }
 
 /// Changes a single key in the file, keeping the rest as the user wrote it.
-pub fn save(key: &str, value: bool) {
+pub fn save(key: &str, value: impl Into<Value>) {
     let Some(path) = config_path() else {
         return;
     };
@@ -135,9 +146,9 @@ fn add_missing(text: &str) -> Option<String> {
     (doc.len() != before).then(|| doc.to_string())
 }
 
-fn with_key(text: &str, key: &str, value: bool) -> Option<String> {
+fn with_key(text: &str, key: &str, value: impl Into<Value>) -> Option<String> {
     let mut doc: DocumentMut = text.parse().ok()?;
-    let mut value = Value::from(value);
+    let mut value = value.into();
     // Changed in place: inserting would lose the comments around it.
     match doc.get_mut(key) {
         Some(item) => {
@@ -197,6 +208,11 @@ mod tests {
             with_key(text, "autohide", false).unwrap(),
             "# mine\nautohide = false # note\nicon_size = 64\n"
         );
+    }
+
+    #[test]
+    fn opacity_never_lets_the_mouse_through() {
+        assert_eq!([0, 50, 100, 900].map(alpha), [1, 128, 255, 255]);
     }
 
     #[test]

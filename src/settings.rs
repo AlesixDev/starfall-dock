@@ -1,0 +1,664 @@
+//! Settings window: every change is applied to the bars as it is made.
+
+use std::cell::Cell;
+
+use tiny_skia::{Color, Pixmap, Rect};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, BitBlt, EndPaint, InvalidateRect, PAINTSTRUCT, SRCCOPY, ScreenToClient,
+};
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VIRTUAL_KEY, VK_DOWN,
+    VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SPACE, VK_UP,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CS_DROPSHADOW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA,
+    GetWindowLongPtrW, HTCAPTION, HTCLIENT, IDC_ARROW, LoadCursorW, RegisterClassW, SW_SHOW,
+    SetForegroundWindow, SetWindowLongPtrW, ShowWindow, WM_CAPTURECHANGED, WM_ERASEBKGND,
+    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCDESTROY, WM_NCHITTEST, WM_PAINT,
+    WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+};
+use windows::core::w;
+
+use crate::config::{self, Config};
+use crate::highlight::hover_color;
+use crate::render::{WHITE, fill_rounded};
+use crate::text::{Font, TextRenderer};
+use crate::util::unpack_point;
+use crate::window::DibSection;
+
+const WIDTH: f32 = 380.0;
+const PAD: f32 = 18.0;
+const HEADER_H: f32 = 44.0;
+const SECTION_H: f32 = 34.0;
+const SLIDER_H: f32 = 54.0;
+const TOGGLE_H: f32 = 36.0;
+const CLOSE: &str = "\u{E8BB}";
+const DIMMED: [u8; 3] = [150, 150, 158];
+
+enum Row {
+    Section(&'static str),
+    Slider {
+        label: &'static str,
+        key: &'static str,
+        unit: &'static str,
+        min: u32,
+        max: u32,
+        step: u32,
+        field: fn(&mut Config) -> &mut u32,
+    },
+    Toggle {
+        label: &'static str,
+        key: &'static str,
+        field: fn(&mut Config) -> &mut bool,
+    },
+    /// Lives in the registry rather than in the config.
+    Autostart,
+}
+
+static ROWS: [Row; 13] = [
+    Row::Section("Dock"),
+    Row::Slider {
+        label: "Tamaño de los iconos",
+        key: "icon_size",
+        unit: " px",
+        min: 24,
+        max: 96,
+        step: 4,
+        field: |c| &mut c.icon_size,
+    },
+    Row::Slider {
+        label: "Opacidad del fondo",
+        key: "dock_opacity",
+        unit: " %",
+        min: 0,
+        max: 100,
+        step: 1,
+        field: |c| &mut c.dock_opacity,
+    },
+    Row::Toggle {
+        label: "Ocultar automáticamente",
+        key: "autohide",
+        field: |c| &mut c.autohide,
+    },
+    Row::Toggle {
+        label: "Reservar su espacio en la pantalla",
+        key: "reserve_space",
+        field: |c| &mut c.reserve_space,
+    },
+    Row::Toggle {
+        label: "Papelera de reciclaje",
+        key: "show_trash",
+        field: |c| &mut c.show_trash,
+    },
+    Row::Toggle {
+        label: "Botón Mostrar escritorio",
+        key: "show_desktop",
+        field: |c| &mut c.show_desktop,
+    },
+    Row::Section("Barra superior"),
+    Row::Toggle {
+        label: "Mostrar la barra superior",
+        key: "show_topbar",
+        field: |c| &mut c.show_topbar,
+    },
+    Row::Slider {
+        label: "Opacidad del fondo",
+        key: "topbar_opacity",
+        unit: " %",
+        min: 0,
+        max: 100,
+        step: 1,
+        field: |c| &mut c.topbar_opacity,
+    },
+    Row::Section("Windows"),
+    Row::Toggle {
+        label: "Ocultar la barra de tareas",
+        key: "hide_taskbar",
+        field: |c| &mut c.hide_taskbar,
+    },
+    Row::Autostart,
+];
+
+impl Row {
+    fn height(&self) -> f32 {
+        match self {
+            Row::Section(_) => SECTION_H,
+            Row::Slider { .. } => SLIDER_H,
+            Row::Toggle { .. } | Row::Autostart => TOGGLE_H,
+        }
+    }
+
+    /// With auto-hide on no space is ever reserved.
+    fn enabled(&self, config: &Config) -> bool {
+        match self {
+            Row::Section(_) => false,
+            Row::Toggle { key, .. } => *key != "reserve_space" || !config.autohide,
+            _ => true,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Spot {
+    Close,
+    Row(usize),
+}
+
+struct Settings {
+    hwnd: HWND,
+    /// Dock window, which owns the config.
+    dock: HWND,
+    scale: f32,
+    width: i32,
+    height: i32,
+    rects: Vec<RECT>,
+    pixmap: Pixmap,
+    dib: DibSection,
+    text: TextRenderer,
+    acrylic: bool,
+    /// Under the mouse, or chosen with the arrow keys.
+    active: Option<Spot>,
+    /// Slider being dragged.
+    dragging: Option<usize>,
+}
+
+thread_local! {
+    static WINDOW: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
+}
+
+/// Opens the window, or brings it to the front if it already was.
+pub fn open(dock: HWND) {
+    let current = WINDOW.get();
+    if !current.is_invalid() {
+        unsafe {
+            let _ = SetForegroundWindow(current);
+        }
+        return;
+    }
+    let Some(mut settings) = Settings::new(dock) else {
+        return;
+    };
+    let screen = crate::appbar::monitor_rect();
+    unsafe {
+        let class = w!("StarfallSettingsWindow");
+        let wc = WNDCLASSW {
+            style: CS_DROPSHADOW,
+            lpfnWndProc: Some(wndproc),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            lpszClassName: class,
+            ..Default::default()
+        };
+        // Fails from the second time on: the class already exists.
+        RegisterClassW(&wc);
+        let Ok(hwnd) = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            class,
+            w!("starfall-settings"),
+            WS_POPUP,
+            (screen.left + screen.right - settings.width) / 2,
+            (screen.top + screen.bottom - settings.height) / 2,
+            settings.width,
+            settings.height,
+            None,
+            None,
+            None,
+            None,
+        ) else {
+            return;
+        };
+        settings.hwnd = hwnd;
+        settings.acrylic = crate::menu::decorate(hwnd);
+        SetWindowLongPtrW(
+            hwnd,
+            GWLP_USERDATA,
+            Box::into_raw(Box::new(settings)) as isize,
+        );
+        WINDOW.set(hwnd);
+        // The dock must be in view to see what changes.
+        crate::window::set_pinned(dock, true);
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetForegroundWindow(hwnd);
+    }
+}
+
+pub fn close() {
+    let hwnd = WINDOW.replace(HWND::default());
+    if !hwnd.is_invalid() {
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+}
+
+/// The config changed from elsewhere: the menu or the file.
+pub fn refresh() {
+    let hwnd = WINDOW.get();
+    if !hwnd.is_invalid() {
+        unsafe {
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+    }
+}
+
+fn contains(r: &RECT, x: i32, y: i32) -> bool {
+    (r.left..r.right).contains(&x) && (r.top..r.bottom).contains(&y)
+}
+
+/// Value of a slider for a position from 0 to 1.
+fn value_at(t: f32, min: u32, max: u32, step: u32) -> u32 {
+    let steps = (t.clamp(0.0, 1.0) * (max - min) as f32 / step as f32).round() as u32;
+    (min + steps * step).min(max)
+}
+
+impl Settings {
+    fn new(dock: HWND) -> Option<Settings> {
+        let dpi = crate::window::window_dpi(dock);
+        let scale = dpi as f32 / 96.0;
+        let px = |logical: f32| (logical * scale).round() as i32;
+        let width = px(WIDTH);
+        let mut y = px(HEADER_H);
+        let mut rects = Vec::with_capacity(ROWS.len());
+        for row in &ROWS {
+            let bottom = y + px(row.height());
+            rects.push(RECT {
+                left: 0,
+                top: y,
+                right: width,
+                bottom,
+            });
+            y = bottom;
+        }
+        let height = y + px(PAD) / 2;
+        Some(Settings {
+            hwnd: HWND::default(),
+            dock,
+            scale,
+            width,
+            height,
+            rects,
+            pixmap: Pixmap::new(width as u32, height as u32)?,
+            dib: DibSection::new(width, height, dpi)?,
+            text: TextRenderer::new(width, px(TOGGLE_H), scale)?,
+            acrylic: false,
+            active: None,
+            dragging: None,
+        })
+    }
+
+    fn px(&self, logical: f32) -> i32 {
+        (logical * self.scale).round() as i32
+    }
+
+    fn close_rect(&self) -> RECT {
+        let side = self.px(HEADER_H);
+        RECT {
+            left: self.width - side,
+            top: 0,
+            right: self.width,
+            bottom: side,
+        }
+    }
+
+    fn hit(&self, x: i32, y: i32) -> Option<Spot> {
+        if contains(&self.close_rect(), x, y) {
+            return Some(Spot::Close);
+        }
+        let config = crate::window::config(self.dock)?;
+        let index = self.rects.iter().position(|r| contains(r, x, y))?;
+        ROWS[index].enabled(&config).then_some(Spot::Row(index))
+    }
+
+    // --- changes -----------------------------------------------------------
+
+    fn set_slider(&self, index: usize, new: impl Fn(u32) -> u32) {
+        let Some(mut config) = crate::window::config(self.dock) else {
+            return;
+        };
+        if let Row::Slider { field, .. } = &ROWS[index] {
+            let value = field(&mut config);
+            *value = new(*value);
+            crate::window::change_config(self.dock, config);
+        }
+    }
+
+    fn drag_to(&self, index: usize, x: i32) {
+        if let Row::Slider { min, max, step, .. } = &ROWS[index] {
+            let pad = self.px(PAD) as f32;
+            let t = (x as f32 - pad) / (self.width as f32 - pad * 2.0);
+            self.set_slider(index, |_| value_at(t, *min, *max, *step));
+        }
+    }
+
+    /// Writes the slider to the file. Not done while dragging.
+    fn save_slider(&self, index: usize) {
+        if let (Row::Slider { key, field, .. }, Some(mut config)) =
+            (&ROWS[index], crate::window::config(self.dock))
+        {
+            config::save(key, i64::from(*field(&mut config)));
+        }
+    }
+
+    fn toggle(&self, index: usize) {
+        match &ROWS[index] {
+            Row::Toggle { key, field, .. } => {
+                let Some(mut config) = crate::window::config(self.dock) else {
+                    return;
+                };
+                let value = field(&mut config);
+                *value = !*value;
+                let value = *value;
+                crate::window::change_config(self.dock, config);
+                config::save(key, value);
+            }
+            Row::Autostart => {
+                if let Err(e) = crate::autostart::set_enabled(!crate::autostart::is_enabled()) {
+                    crate::util::dbg_log!("inicio con Windows: {e}");
+                }
+                refresh();
+            }
+            _ => {}
+        }
+    }
+
+    // --- input -------------------------------------------------------------
+
+    fn set_active(&mut self, active: Option<Spot>) {
+        if active != self.active {
+            self.active = active;
+            refresh();
+        }
+    }
+
+    fn on_mouse_move(&mut self, x: i32, y: i32) {
+        if let Some(index) = self.dragging {
+            self.drag_to(index, x);
+            return;
+        }
+        let mut tme = TRACKMOUSEEVENT {
+            cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+            dwFlags: TME_LEAVE,
+            hwndTrack: self.hwnd,
+            dwHoverTime: 0,
+        };
+        unsafe {
+            let _ = TrackMouseEvent(&mut tme);
+        }
+        self.set_active(self.hit(x, y));
+    }
+
+    fn on_press(&mut self, x: i32, y: i32) {
+        if let Some(Spot::Row(index)) = self.hit(x, y)
+            && matches!(ROWS[index], Row::Slider { .. })
+        {
+            self.dragging = Some(index);
+            unsafe { SetCapture(self.hwnd) };
+            self.drag_to(index, x);
+        }
+    }
+
+    fn end_drag(&mut self) -> bool {
+        let dragged = self.dragging.take();
+        if let Some(index) = dragged {
+            self.save_slider(index);
+        }
+        dragged.is_some()
+    }
+
+    fn on_key(&mut self, key: VIRTUAL_KEY) {
+        let row = match self.active {
+            Some(Spot::Row(index)) => Some(index),
+            _ => None,
+        };
+        match (key, row) {
+            (VK_UP, _) => self.move_active(-1),
+            (VK_DOWN, _) => self.move_active(1),
+            (VK_LEFT | VK_RIGHT, Some(index)) => {
+                if let Row::Slider { min, max, step, .. } = &ROWS[index] {
+                    self.set_slider(index, |v| {
+                        let v = if key == VK_LEFT {
+                            v.saturating_sub(*step)
+                        } else {
+                            v.saturating_add(*step)
+                        };
+                        v.clamp(*min, *max)
+                    });
+                    self.save_slider(index);
+                }
+            }
+            (VK_SPACE | VK_RETURN, Some(index)) => self.toggle(index),
+            _ => {}
+        }
+    }
+
+    fn move_active(&mut self, by: isize) {
+        let Some(config) = crate::window::config(self.dock) else {
+            return;
+        };
+        let from = match self.active {
+            Some(Spot::Row(index)) => Some(index),
+            _ => None,
+        };
+        let next = crate::menu::step(from, by, ROWS.len(), |i| ROWS[i].enabled(&config));
+        self.set_active(next.map(Spot::Row));
+    }
+
+    // --- drawing -----------------------------------------------------------
+
+    fn draw(&mut self) {
+        let Some(mut config) = crate::window::config(self.dock) else {
+            return;
+        };
+        let scale = self.scale;
+        let pad = self.px(PAD);
+        let (header, close) = (self.px(HEADER_H), self.close_rect());
+        let (label_dy, track_dy) = (self.px(17.0), self.px(38.0));
+        let (switch_w, switch_h) = (34.0 * scale, 18.0 * scale);
+        let (text, pixmap) = (&self.text, &mut self.pixmap);
+        let white = |alpha| Color::from_rgba8(255, 255, 255, alpha);
+        let solid = Color::from_rgba8(WHITE[0], WHITE[1], WHITE[2], 255);
+        let fill = |pixmap: &mut Pixmap, l: f32, t: f32, w: f32, h: f32, r: f32, color| {
+            if let Some(rect) = Rect::from_xywh(l, t, w, h) {
+                fill_rounded(pixmap, rect, r, color);
+            }
+        };
+
+        pixmap.fill(if self.acrylic {
+            Color::TRANSPARENT
+        } else {
+            Color::from_rgba8(24, 24, 28, 255)
+        });
+        text.draw(pixmap, Font::Text, "Ajustes", pad, header / 2, WHITE);
+        if self.active == Some(Spot::Close) {
+            let inset = 7.0 * scale;
+            let side = header as f32 - inset * 2.0;
+            let left = close.left as f32 + inset;
+            fill(
+                pixmap,
+                left,
+                inset,
+                side,
+                side,
+                5.0 * scale,
+                hover_color(1.0),
+            );
+        }
+        let glyph_x = (close.left + close.right - text.measure(Font::Icon, CLOSE).0) / 2;
+        text.draw(pixmap, Font::Icon, CLOSE, glyph_x, header / 2, WHITE);
+
+        for (index, (row, r)) in ROWS.iter().zip(&self.rects).enumerate() {
+            let enabled = row.enabled(&config);
+            let color = if enabled { WHITE } else { DIMMED };
+            let mid = (r.top + r.bottom) / 2;
+            let right = self.width - pad;
+            if enabled && self.active == Some(Spot::Row(index)) {
+                let inset = pad as f32 / 2.0;
+                let (w, h) = (self.width as f32 - inset * 2.0, (r.bottom - r.top) as f32);
+                fill(
+                    pixmap,
+                    inset,
+                    r.top as f32,
+                    w,
+                    h,
+                    5.0 * scale,
+                    hover_color(0.6),
+                );
+            }
+            let (label, on) = match row {
+                Row::Section(label) => {
+                    text.draw(pixmap, Font::Text, label, pad, mid, DIMMED);
+                    continue;
+                }
+                Row::Slider {
+                    label,
+                    unit,
+                    min,
+                    max,
+                    field,
+                    ..
+                } => {
+                    let value = *field(&mut config);
+                    let shown = format!("{value}{unit}");
+                    let label_y = r.top + label_dy;
+                    text.draw(pixmap, Font::Text, label, pad, label_y, WHITE);
+                    let x = right - text.measure(Font::Text, &shown).0;
+                    text.draw(pixmap, Font::Text, &shown, x, label_y, DIMMED);
+
+                    let t = (value.clamp(*min, *max) - min) as f32 / (max - min) as f32;
+                    let (left, width) = (pad as f32, (right - pad) as f32);
+                    let y = (r.top + track_dy) as f32;
+                    let (track, knob) = (4.0 * scale, 14.0 * scale);
+                    let top = y - track / 2.0;
+                    fill(pixmap, left, top, width, track, track / 2.0, white(50));
+                    fill(pixmap, left, top, width * t, track, track / 2.0, solid);
+                    let x = left + (width - knob) * t;
+                    fill(pixmap, x, y - knob / 2.0, knob, knob, knob / 2.0, solid);
+                    continue;
+                }
+                Row::Toggle { label, field, .. } => (*label, *field(&mut config)),
+                Row::Autostart => ("Iniciar con Windows", crate::autostart::is_enabled()),
+            };
+            text.draw(pixmap, Font::Text, label, pad, mid, color);
+            let (x, y) = (right as f32 - switch_w, mid as f32 - switch_h / 2.0);
+            let on = on && enabled;
+            let back = if on { solid } else { white(50) };
+            fill(pixmap, x, y, switch_w, switch_h, switch_h / 2.0, back);
+            let gap = 3.0 * scale;
+            let knob = switch_h - gap * 2.0;
+            let (x, color) = if on {
+                (
+                    x + switch_w - knob - gap,
+                    Color::from_rgba8(24, 24, 28, 255),
+                )
+            } else {
+                (x + gap, white(if enabled { 220 } else { 90 }))
+            };
+            fill(pixmap, x, y + gap, knob, knob, knob / 2.0, color);
+        }
+        self.dib.blit(&self.pixmap);
+    }
+}
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    unsafe {
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Settings;
+        if ptr.is_null() {
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+        let settings = &mut *ptr;
+        let (x, y) = unpack_point(lparam);
+        match msg {
+            WM_PAINT => {
+                settings.draw();
+                let mut ps = PAINTSTRUCT::default();
+                let hdc = BeginPaint(hwnd, &mut ps);
+                let (w, h) = (settings.width, settings.height);
+                let _ = BitBlt(hdc, 0, 0, w, h, Some(settings.dib.hdc), 0, 0, SRCCOPY);
+                let _ = EndPaint(hwnd, &ps);
+            }
+            WM_ERASEBKGND => return LRESULT(1),
+            // The header moves the window.
+            WM_NCHITTEST => {
+                let mut pt = POINT { x, y };
+                let _ = ScreenToClient(hwnd, &mut pt);
+                let header = pt.y < settings.px(HEADER_H);
+                let on_close = contains(&settings.close_rect(), pt.x, pt.y);
+                let area = if header && !on_close {
+                    HTCAPTION
+                } else {
+                    HTCLIENT
+                };
+                return LRESULT(area as isize);
+            }
+            WM_MOUSEMOVE => settings.on_mouse_move(x, y),
+            WM_MOUSELEAVE => settings.set_active(None),
+            WM_LBUTTONDOWN => settings.on_press(x, y),
+            WM_LBUTTONUP => {
+                if settings.end_drag() {
+                    let _ = ReleaseCapture();
+                    return LRESULT(0);
+                }
+                match settings.hit(x, y) {
+                    // `settings` is gone afterwards.
+                    Some(Spot::Close) => close(),
+                    Some(Spot::Row(index)) => settings.toggle(index),
+                    None => {}
+                }
+            }
+            WM_CAPTURECHANGED => {
+                settings.end_drag();
+            }
+            WM_KEYDOWN => match VIRTUAL_KEY(wparam.0 as u16) {
+                VK_ESCAPE => close(),
+                key => settings.on_key(key),
+            },
+            WM_NCDESTROY => {
+                let dock = settings.dock;
+                WINDOW.set(HWND::default());
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                // SAFETY: it came from `Box::into_raw` in `open`, and nobody
+                // else can reach it anymore.
+                drop(Box::from_raw(ptr));
+                crate::window::set_pinned(dock, false);
+            }
+            _ => return DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+        LRESULT(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sliders_snap_to_their_steps() {
+        assert_eq!(value_at(-1.0, 24, 96, 4), 24);
+        assert_eq!(value_at(0.5, 24, 96, 4), 60);
+        assert_eq!(value_at(0.51, 24, 96, 4), 60);
+        assert_eq!(value_at(2.0, 24, 96, 4), 96);
+    }
+
+    /// Otherwise the change would be written under a key nobody reads.
+    #[test]
+    fn every_row_matches_its_key() {
+        for row in &ROWS {
+            let mut config = Config::default();
+            let (key, expected) = match row {
+                Row::Slider { key, field, .. } => {
+                    *field(&mut config) = 77;
+                    (key, toml::Value::from(77))
+                }
+                Row::Toggle { key, field, .. } => {
+                    let value = field(&mut config);
+                    *value = !*value;
+                    (key, toml::Value::from(*value))
+                }
+                _ => continue,
+            };
+            let table = toml::Table::try_from(&config).unwrap();
+            assert_eq!(table.get(*key), Some(&expected), "{key}");
+        }
+    }
+}

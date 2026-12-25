@@ -410,8 +410,7 @@ fn on_notify(data: &[u8], accepted: bool) -> bool {
         n.guid.map(|g| u32::from_le_bytes([g[0], g[1], g[2], g[3]])),
         n.tip
     );
-    // The dock itself already has its menu in both bars.
-    if pid == std::process::id() || n.guid.as_ref().is_some_and(is_system_icon) {
+    if n.guid.as_ref().is_some_and(is_system_icon) {
         return false;
     }
     // Before taking the borrow: it talks to GDI.

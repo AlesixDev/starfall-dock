@@ -13,6 +13,7 @@ mod media;
 mod menu;
 mod power;
 mod render;
+mod settings;
 mod shell;
 mod sysinfo;
 mod taskbar;
@@ -105,6 +106,8 @@ pub struct AppState {
     pub dragging: bool,
     /// One of our menus is open: the dock must not hide underneath it.
     pub menu_open: bool,
+    /// The settings are open: the dock stays in view.
+    pub pinned: bool,
     /// `true` between `ABM_NEW` and `ABM_REMOVE`. If the process died without
     /// the remove, the shell would leave the work area shrunk.
     pub appbar_registered: bool,
@@ -141,6 +144,7 @@ impl AppState {
             lbutton_down: false,
             dragging: false,
             menu_open: false,
+            pinned: false,
             appbar_registered: false,
             fullscreen_app: false,
             relayout_guard: false,
@@ -237,7 +241,7 @@ fn main() {
         window::raise(app);
         window::present(app);
         if app.config.show_topbar {
-            topbar::open(app.hwnd, app.config.tooltip_delay());
+            topbar::open(app.hwnd, &app.config);
         }
     }
 

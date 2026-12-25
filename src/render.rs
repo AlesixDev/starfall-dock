@@ -19,8 +19,8 @@ pub const REVEAL_PX: f32 = 2.0;
 pub const WHITE: [u8; 3] = [235, 235, 240];
 
 /// Background of both bars.
-pub fn bar_color() -> Color {
-    Color::from_rgba8(24, 24, 28, 200)
+pub fn bar_color(alpha: u8) -> Color {
+    Color::from_rgba8(24, 24, 28, alpha)
 }
 
 /// Geometry derived from config + DPI + item count. Cheap to compute, so it is
@@ -156,6 +156,7 @@ pub fn draw(state: &mut AppState) {
     let baseline = m.icon_baseline(h) + offset;
     let bar_top = m.bar_top(h) + offset;
     let sep_index = separator_index(state);
+    let alpha = crate::config::alpha(state.config.dock_opacity);
     let hidden = state.autohide.phase == crate::AutohidePhase::Hidden;
 
     // Disjoint fields: we have to destructure to paint on `pixmap` while
@@ -190,7 +191,7 @@ pub fn draw(state: &mut AppState) {
     }
 
     if let Some(rect) = Rect::from_ltrb(left, bar_top, right, h) {
-        fill_rounded(pixmap, rect, m.radius, bar_color());
+        fill_rounded(pixmap, rect, m.radius, bar_color(alpha));
         // 1px inner border: gives it the relief of the macOS dock without
         // needing blur or shadows.
         if let Some(inner) = Rect::from_ltrb(left + 1.0, bar_top + 1.0, right - 1.0, h) {

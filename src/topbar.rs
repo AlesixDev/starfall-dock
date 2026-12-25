@@ -21,6 +21,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::PCWSTR;
 
 use crate::appbar::{self, WM_APP_APPBAR};
+use crate::config::{self, Config};
 use crate::equalizer::{self, WM_APP_LEVELS};
 use crate::highlight::{ANIM_MS, Highlight, Spot, hover_color};
 use crate::media::{self, Track, WM_APP_MEDIA};
@@ -116,6 +117,8 @@ struct Topbar {
     /// Dock window, which owns the app menu.
     dock: HWND,
     tooltip_delay: u32,
+    /// Of the background.
+    alpha: u8,
     scale: f32,
     width: i32,
     top: i32,
@@ -153,7 +156,7 @@ pub fn is_open() -> bool {
     !BAR.get().is_invalid()
 }
 
-pub fn open(dock: HWND, tooltip_delay: u32) {
+pub fn open(dock: HWND, config: &Config) {
     if is_open() {
         return;
     }
@@ -193,7 +196,8 @@ pub fn open(dock: HWND, tooltip_delay: u32) {
         let mut bar = Box::new(Topbar {
             hwnd,
             dock,
-            tooltip_delay,
+            tooltip_delay: config.tooltip_delay(),
+            alpha: config::alpha(config.topbar_opacity),
             scale: 1.0,
             width: 1,
             top: 0,
@@ -230,12 +234,14 @@ pub fn open(dock: HWND, tooltip_delay: u32) {
 }
 
 /// Applies the settings that can change while it is open.
-pub fn configure(tooltip_delay: u32) {
+pub fn configure(config: &Config) {
     let ptr = unsafe { GetWindowLongPtrW(BAR.get(), GWLP_USERDATA) } as *mut Topbar;
     // SAFETY: same thread and same pointer the `WndProc` uses; it is null when
     // the topbar is closed.
     if let Some(bar) = unsafe { ptr.as_mut() } {
-        bar.tooltip_delay = tooltip_delay;
+        bar.tooltip_delay = config.tooltip_delay();
+        bar.alpha = config::alpha(config.topbar_opacity);
+        bar.redraw();
     }
 }
 
@@ -471,7 +477,7 @@ impl Topbar {
         let Some(rect) = to_rect(&area) else {
             return;
         };
-        clear_rect(&mut self.pixmap, rect, bar_color());
+        clear_rect(&mut self.pixmap, rect, bar_color(self.alpha));
         if hovered {
             fill_rect(&mut self.pixmap, rect, hover_color(1.0));
         }
@@ -730,7 +736,7 @@ impl Topbar {
         pixmap.fill(Color::TRANSPARENT);
         let width = self.width as f32;
         if let Some(rect) = Rect::from_ltrb(0.0, 0.0, width, bar_h as f32) {
-            fill_rect(pixmap, rect, bar_color());
+            fill_rect(pixmap, rect, bar_color(self.alpha));
         }
         if let Some(rect) = Rect::from_ltrb(0.0, bar_h as f32 - 1.0, width, bar_h as f32) {
             fill_rect(pixmap, rect, Color::from_rgba8(255, 255, 255, 28));
