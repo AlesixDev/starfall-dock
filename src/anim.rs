@@ -96,6 +96,8 @@ enum Curve {
     In,
     /// Goes slightly past the end and comes back.
     Spring,
+    /// Starts slow, slows down for longer, and never goes past the end.
+    Glide,
 }
 
 /// A value on its way from one number to another. It depends on the time, not
@@ -135,6 +137,14 @@ impl Motion {
         }
     }
 
+    /// For large shapes, where a sudden start or a bounce is too much.
+    pub fn glide(from: f32, to: f32, ms: u64) -> Motion {
+        Motion {
+            curve: Curve::Glide,
+            ..Motion::ease(from, to, ms)
+        }
+    }
+
     pub fn value(&self) -> f32 {
         self.at(self.start.elapsed())
     }
@@ -151,6 +161,12 @@ impl Motion {
         let k = match self.curve {
             Curve::Out => 1.0 - (1.0 - t).powi(4),
             Curve::In => t * t,
+            Curve::Glide => {
+                // A spring with just enough damping not to bounce.
+                const SPEED: f32 = 9.0;
+                let at = |t: f32| 1.0 - (1.0 + SPEED * t) * (-SPEED * t).exp();
+                at(t) / at(1.0)
+            }
             Curve::Spring => {
                 // It has settled by the end.
                 const DAMPING: f32 = 6.4;
@@ -183,7 +199,8 @@ mod tests {
 
     #[test]
     fn motions_start_and_end_where_they_should() {
-        for motion in [Motion::ease, Motion::leave, Motion::spring].map(|new| new(2.0, 5.0, 200)) {
+        let all = [Motion::ease, Motion::leave, Motion::spring, Motion::glide];
+        for motion in all.map(|new| new(2.0, 5.0, 200)) {
             let motion = Motion {
                 time: Duration::from_millis(200),
                 ..motion

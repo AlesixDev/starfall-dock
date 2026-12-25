@@ -56,8 +56,8 @@ const NOTE: &str = "\u{E8D6}";
 
 const TIMER_WATCH: usize = 1;
 const WATCH_MS: u32 = 40;
-const OPEN_MS: u64 = 480;
-const CLOSE_MS: u64 = 320;
+const OPEN_MS: u64 = 720;
+const CLOSE_MS: u64 = 520;
 
 thread_local! {
     static WINDOW: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
@@ -284,7 +284,7 @@ impl Player {
             icons: TextRenderer::new(px(BUTTON), px(BUTTON), scale * 1.5)?,
             track,
             levels: [0; equalizer::BANDS],
-            motion: Motion::spring(0.0, 1.0, OPEN_MS),
+            motion: Motion::glide(0.0, 1.0, OPEN_MS),
             frames: None,
             closing: false,
             hovered: None,
@@ -306,9 +306,9 @@ impl Player {
         self.closing = closing;
         let from = self.motion.value();
         self.motion = if closing {
-            Motion::ease(from, 0.0, CLOSE_MS)
+            Motion::glide(from, 0.0, CLOSE_MS)
         } else {
-            Motion::spring(from, 1.0, OPEN_MS)
+            Motion::glide(from, 1.0, OPEN_MS)
         };
         self.frames = Some(Frames::start(self.hwnd));
     }
@@ -617,14 +617,16 @@ impl Player {
         }
 
         // The title of the bar goes out first, and then the card comes in.
-        let leaving = (1.0 - p / 0.3).clamp(0.0, 1.0);
+        let leaving = (1.0 - p / 0.4).clamp(0.0, 1.0);
         if leaving > 0.0 {
-            let x = l + (BAR_PAD * 2.0 + BAR_COVER) * s - NAME_X as f32;
+            // Pushed by the cover as it grows.
+            let cover = lerp(BAR_PAD, PAD, p) + lerp(BAR_COVER, ART, p);
+            let x = l + (cover + BAR_PAD) * s - NAME_X as f32;
             let y = (from[1] + from[3]) / 2.0 + (t - from[1]) - self.name.height() as f32 / 2.0;
-            let place = Transform::from_translate(x.round(), y.round());
+            let place = Transform::from_translate(x, y);
             draw_image(canvas, &self.name, rect, radius, place, leaving);
         }
-        let shown = ((p - 0.4) / 0.5).clamp(0.0, 1.0);
+        let shown = ((p - 0.35) / 0.6).clamp(0.0, 1.0);
         if shown > 0.0 {
             // Together with the card, as if it was closer.
             let k = if still {
