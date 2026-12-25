@@ -6,7 +6,7 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, EndPaint, InvalidateRect, PAINTSTRUCT, SRCCOPY,
+    BeginPaint, BitBlt, EndPaint, InvalidateRect, PAINTSTRUCT, SRCCOPY, UpdateWindow,
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -16,13 +16,15 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_DROPSHADOW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
     GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongPtrW, GetWindowRect, IDC_ARROW,
-    KillTimer, LoadCursorW, MSG, PostQuitMessage, RegisterClassW, SW_SHOW, SetForegroundWindow,
-    SetTimer, SetWindowLongPtrW, ShowWindow, TranslateMessage, WM_ERASEBKGND, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER,
-    WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    KillTimer, LoadCursorW, MSG, PostQuitMessage, RegisterClassW, SW_SHOW, SWP_NOACTIVATE,
+    SWP_NOCOPYBITS, SWP_NOZORDER, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, TranslateMessage, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{PCWSTR, s, w};
 
+use crate::anim::{Frames, Motion, WM_APP_FRAME, fade, lerp};
 use crate::highlight::{ANIM_MS, Highlight, Spot};
 use crate::render::{WHITE, fill_rect};
 use crate::text::{Font, TextRenderer};
@@ -43,6 +45,9 @@ const TILE: f32 = 100.0;
 const TILE_PAD: f32 = 10.0;
 const TILE_ICON_SCALE: f32 = 1.9;
 const CHECK: &str = "\u{E73E}";
+
+const OPEN_MS: u64 = 220;
+const CLOSE_MS: u64 = 120;
 
 const TIMER_WATCH: usize = 1;
 const WATCH_MS: u32 = 40;
@@ -107,6 +112,17 @@ struct Menu<'a> {
     activated: bool,
     done: bool,
     chosen: Option<usize>,
+    /// From folded (0) to open (1).
+    motion: Motion,
+    /// Runs only while `motion` does.
+    frames: Option<Frames>,
+    closing: bool,
+    /// Where it goes once open, and which part stays still while it unfolds:
+    /// from 0, the top, to 1, the bottom.
+    origin: (i32, i32),
+    pivot: f32,
+    /// Part of the content that is cut off, on the left and on top.
+    offset: (i32, i32),
 }
 
 enum Place {
@@ -143,7 +159,9 @@ fn open(owner: HWND, entries: &[MenuEntry], place: Place) -> Option<usize> {
 
 fn run(owner: HWND, entries: &[MenuEntry], place: Place, previous: HWND) -> Option<usize> {
     let mut menu = Menu::new(owner, entries)?;
-    let (x, y) = menu.place(place);
+    let (x, y) = menu.place(&place);
+    menu.origin = (x, y);
+    menu.pivot = menu.pivot(&place);
     unsafe {
         let class = w!("StarfallMenuWindow");
         let wc = WNDCLASSW {
@@ -177,6 +195,8 @@ fn run(owner: HWND, entries: &[MenuEntry], place: Place, previous: HWND) -> Opti
 
         // Raw pointer rather than `&mut`: the `WndProc` accesses the same state
         // while this loop runs.
+        menu.frames = Some(Frames::start(hwnd));
+        menu.frame(hwnd);
         let menu = &raw mut menu;
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, menu as isize);
         // Discards the click that opened the menu.
@@ -189,7 +209,7 @@ fn run(owner: HWND, entries: &[MenuEntry], place: Place, previous: HWND) -> Opti
         let mut msg = MSG::default();
         loop {
             // `done` is changed by the `WndProc`, through the same pointer.
-            if (*menu).done {
+            if (*menu).done && !(*menu).leave(hwnd) {
                 break;
             }
             match GetMessageW(&mut msg, None, 0, 0).0 {
@@ -374,6 +394,12 @@ impl<'a> Menu<'a> {
             activated: false,
             done: false,
             chosen: None,
+            motion: Motion::ease(0.0, 1.0, OPEN_MS),
+            frames: None,
+            closing: false,
+            origin: (0, 0),
+            pivot: 0.0,
+            offset: (0, 0),
         })
     }
 
@@ -381,7 +407,86 @@ impl<'a> Menu<'a> {
         (logical * self.scale).round() as i32
     }
 
-    fn place(&self, place: Place) -> (i32, i32) {
+    fn pivot(&self, place: &Place) -> f32 {
+        let mut pt = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut pt);
+        }
+        match place {
+            Place::ScreenCenter => 0.5,
+            Place::Above(_) => 1.0,
+            // The side the mouse is on.
+            Place::Cursor if pt.y > self.origin.1 + self.height / 2 => 1.0,
+            Place::Cursor => 0.0,
+        }
+    }
+
+    /// Advances the opening or the closing. `false` when it is over.
+    fn frame(&mut self, hwnd: HWND) -> bool {
+        if let Some(frames) = &self.frames {
+            frames.next();
+        }
+        let p = self.motion.value();
+        let moving = !self.motion.done();
+        let size = |full: i32, least: f32| (full as f32 * lerp(least, 1.0, p)).round() as i32;
+        let centered = self.pivot == 0.5;
+        let w = size(self.width, 0.92);
+        let h = size(self.height, if centered { 0.85 } else { 0.45 });
+        self.offset = (
+            (self.width - w) / 2,
+            ((self.height - h) as f32 * self.pivot).round() as i32,
+        );
+        self.present();
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                self.origin.0 + self.offset.0,
+                self.origin.1 + self.offset.1,
+                w,
+                h,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS,
+            );
+            let _ = InvalidateRect(Some(hwnd), None, false);
+            let _ = UpdateWindow(hwnd);
+        }
+        if !moving {
+            self.frames = None;
+        }
+        moving
+    }
+
+    /// Called once `done`. `false` when there is nothing left to see.
+    fn leave(&mut self, hwnd: HWND) -> bool {
+        if !self.closing {
+            self.closing = true;
+            self.motion = Motion::leave(self.motion.value(), 0.0, CLOSE_MS);
+            self.frames = Some(Frames::start(hwnd));
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+        }
+        !self.motion.done()
+    }
+
+    /// From window coordinates to those of the open menu.
+    fn local(&self, (x, y): (i32, i32)) -> (i32, i32) {
+        (x + self.offset.0, y + self.offset.1)
+    }
+
+    fn present(&mut self) {
+        let p = self.motion.value();
+        // Without blur the background is part of the image.
+        if self.acrylic && p < 1.0 {
+            let mut faded = self.pixmap.clone();
+            fade(&mut faded, p);
+            self.dib.blit(&faded);
+        } else {
+            self.dib.blit(&self.pixmap);
+        }
+    }
+
+    fn place(&self, place: &Place) -> (i32, i32) {
         let screen = crate::appbar::monitor_rect();
         let gap = self.px(GAP);
         let (x, y) = match place {
@@ -389,7 +494,7 @@ impl<'a> Menu<'a> {
                 (screen.left + screen.right - self.width) / 2,
                 (screen.top + screen.bottom - self.height) / 2,
             ),
-            Place::Above(pt) => (pt.x - self.width / 2, pt.y - gap - self.height),
+            &Place::Above(pt) => (pt.x - self.width / 2, pt.y - gap - self.height),
             Place::Cursor => {
                 let mut pt = POINT::default();
                 unsafe {
@@ -462,7 +567,7 @@ impl<'a> Menu<'a> {
                 }
             }
         }
-        self.dib.blit(&self.pixmap);
+        self.present();
     }
 
     fn selectable(&self, index: usize) -> bool {
@@ -473,14 +578,15 @@ impl<'a> Menu<'a> {
     }
 
     fn hit(&self, lparam: LPARAM) -> Option<usize> {
-        let (x, y) = unpack_point(lparam);
+        let (x, y) = self.local(unpack_point(lparam));
         self.rects
             .iter()
             .position(|r| (r.left..r.right).contains(&x) && (r.top..r.bottom).contains(&y))
             .filter(|&i| self.selectable(i))
     }
 
-    fn contains(&self, (x, y): (i32, i32)) -> bool {
+    fn contains(&self, at: (i32, i32)) -> bool {
+        let (x, y) = self.local(at);
         (0..self.width).contains(&x) && (0..self.height).contains(&y)
     }
 
@@ -587,13 +693,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     menu.width,
                     menu.height,
                     Some(menu.dib.hdc),
-                    0,
-                    0,
+                    menu.offset.0,
+                    menu.offset.1,
                     SRCCOPY,
                 );
                 let _ = EndPaint(hwnd, &ps);
             }
             WM_ERASEBKGND => return LRESULT(1),
+            WM_APP_FRAME => {
+                menu.frame(hwnd);
+            }
+            // It is on its way out.
+            WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONUP
+            | WM_KEYDOWN
+                if menu.done => {}
             WM_MOUSEMOVE => {
                 let hit = menu.hit(lparam);
                 menu.hover(hwnd, hit);

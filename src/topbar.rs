@@ -20,6 +20,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::PCWSTR;
 
+use crate::anim::{Frames, Motion, WM_APP_FRAME, lerp};
 use crate::appbar::{self, WM_APP_APPBAR};
 use crate::backdrop::Backdrop;
 use crate::config::{self, Config, Module, TopbarStyle};
@@ -131,6 +132,12 @@ struct Topbar {
     panel: Option<Panel>,
     /// Active window when it was opened: if it changes, the panel closes.
     panel_foreground: HWND,
+    /// Opening or closing of the panel, from 0 to 1.
+    panel_motion: Motion,
+    /// Last image of the panel, while it closes.
+    ghost: Option<(Pixmap, RECT)>,
+    /// Runs only while `panel_motion` does.
+    frames: Option<Frames>,
     hovered: Option<Kind>,
     highlight: Option<Highlight>,
     /// `TIMER_ANIM` is armed.
@@ -211,6 +218,9 @@ pub fn open(dock: HWND, config: &Config) {
             segments: Vec::new(),
             panel: None,
             panel_foreground: HWND::default(),
+            panel_motion: Motion::ease(1.0, 1.0, 0),
+            ghost: None,
+            frames: None,
             hovered: None,
             highlight: None,
             animating: false,
@@ -277,6 +287,7 @@ pub fn set_hidden(hidden: bool) {
     if hidden {
         bar.hide_tooltip();
         bar.close_panel();
+        bar.ghost = None;
     }
     let show = if hidden { SW_HIDE } else { SW_SHOWNOACTIVATE };
     unsafe {
@@ -468,7 +479,9 @@ impl Topbar {
             + self
                 .panel
                 .as_ref()
-                .map_or(self.bar_bottom(), |p| p.rect.bottom);
+                .map(|p| p.rect.bottom)
+                .or(self.ghost.as_ref().map(|(_, r)| r.bottom))
+                .unwrap_or(self.bar_bottom());
         let dpi = (self.scale * 96.0).round() as u32;
         if self
             .dib
@@ -654,7 +667,7 @@ impl Topbar {
     /// Repaints only the bars: called up to 30 times per second.
     fn animate_equalizer(&mut self) {
         self.levels = equalizer::levels();
-        if self.animating {
+        if self.animating || self.frames.is_some() {
             // The next highlight frame repaints everything, bars included.
             return;
         }
@@ -770,6 +783,9 @@ impl Topbar {
 
     fn open_panel(&mut self) {
         self.panel = Some(Panel::default());
+        self.ghost = None;
+        self.panel_motion = Motion::spring(0.0, 1.0, 380);
+        self.frames = Some(Frames::start(self.hwnd));
         self.panel_foreground = unsafe { GetForegroundWindow() };
         // Discards clicks from before it opened.
         pressed_since_last_call();
@@ -780,6 +796,13 @@ impl Topbar {
     fn close_panel(&mut self) {
         unsafe {
             let _ = KillTimer(Some(self.hwnd), TIMER_PANEL);
+        }
+        if let Some(panel) = &self.panel {
+            let image = self.draw_panel(panel);
+            self.ghost = image.map(|image| (image, panel.rect));
+            let from = self.panel_motion.value().min(1.0);
+            self.panel_motion = Motion::ease(from, 0.0, 160);
+            self.frames = Some(Frames::start(self.hwnd));
         }
         if self.panel.take().is_some() {
             if matches!(self.hovered, Some(Kind::Icon(_))) {
@@ -937,7 +960,6 @@ impl Topbar {
         let (full, scale) = (self.config.topbar_style == TopbarStyle::Full, self.scale);
         let (ink, faded, borders) = (self.ink(), self.faded(), self.config.borders);
         let pad = self.px(8.0);
-        let icon = self.px(ICON);
         let cover_px = self.px(COVER);
         let (glyph_gap, inset, radius) = (self.px(GLYPH_GAP), self.px(3.0), 6.0 * self.scale);
         let tip = self
@@ -947,6 +969,11 @@ impl Topbar {
             .filter(|(_, text)| !text.is_empty());
         let (tip_gap, tip_h) = (self.px(TIP_GAP) / 2, self.px(TIP_H));
         let highlight = self.highlight;
+        let panel = match (&self.panel, &self.ghost) {
+            (Some(panel), _) => self.draw_panel(panel).map(|image| (image, panel.rect)),
+            (None, ghost) => ghost.clone(),
+        };
+        let panel_shown = self.panel_motion.value();
         let Some(text) = &self.text else {
             return;
         };
@@ -1027,54 +1054,21 @@ impl Topbar {
             }
         }
 
-        if let Some(panel) = &self.panel {
-            let r = panel.rect;
-            // 1px border: the inner fill covers the rest.
-            if let Some(rect) = to_rect(&r) {
-                fill_rounded(
-                    pixmap,
-                    rect,
-                    radius * 1.5,
-                    Color::from_rgba8(70, 70, 78, 255),
-                );
-            }
-            if let Some(rect) = to_rect(&RECT {
-                left: r.left + 1,
-                top: r.top + 1,
-                right: r.right - 1,
-                bottom: r.bottom - 1,
-            }) {
-                fill_rounded(
-                    pixmap,
-                    rect,
-                    radius * 1.5,
-                    Color::from_rgba8(32, 32, 38, 255),
-                );
-            }
-            if let Some(h) = highlight.filter(|h| h.spot.in_panel) {
-                h.draw(pixmap, radius);
-            }
-            for (index, cell) in &panel.cells {
-                let x = (cell.left + cell.right - icon) / 2;
-                let y = (cell.top + cell.bottom - icon) / 2;
-                tray::with_icons(|icons| {
-                    let Some(source) = icons.get(*index).and_then(|i| i.icon.as_ref()) else {
-                        return;
-                    };
-                    let k = icon as f32 / source.width() as f32;
-                    pixmap.draw_pixmap(
-                        0,
-                        0,
-                        source.as_ref(),
-                        &PixmapPaint {
-                            quality: FilterQuality::Bicubic,
-                            ..Default::default()
-                        },
-                        Transform::from_row(k, 0.0, 0.0, k, x as f32, y as f32),
-                        None,
-                    );
-                });
-            }
+        if let Some((image, r)) = panel {
+            // It unfolds from the arrow.
+            let k = lerp(0.8, 1.0, panel_shown);
+            let x = (r.left + r.right) as f32 / 2.0 - image.width() as f32 * k / 2.0;
+            let paint = PixmapPaint {
+                opacity: panel_shown.clamp(0.0, 1.0),
+                quality: if k == 1.0 {
+                    FilterQuality::Nearest
+                } else {
+                    FilterQuality::Bilinear
+                },
+                ..Default::default()
+            };
+            let place = Transform::from_row(k, 0.0, 0.0, k, x, r.top as f32);
+            pixmap.draw_pixmap(0, 0, image.as_ref(), &paint, place, None);
         }
 
         if let Some((kind, label)) = tip {
@@ -1112,6 +1106,52 @@ impl Topbar {
             dib.push_to(self.hwnd, 0, self.top);
         }
         self.sync_backdrop();
+    }
+
+    /// The panel on its own, to be able to scale it.
+    fn draw_panel(&self, panel: &Panel) -> Option<Pixmap> {
+        let r = panel.rect;
+        let (w, h) = (r.right - r.left, r.bottom - r.top);
+        let mut image = Pixmap::new(w.max(1) as u32, h.max(1) as u32)?;
+        let radius = 6.0 * self.scale;
+        // 1px border: the inner fill covers the rest.
+        let whole = Rect::from_xywh(0.0, 0.0, w as f32, h as f32)?;
+        let border = Color::from_rgba8(70, 70, 78, 255);
+        fill_rounded(&mut image, whole, radius * 1.5, border);
+        if let Some(inner) = whole.inset(1.0, 1.0) {
+            let back = Color::from_rgba8(32, 32, 38, 255);
+            fill_rounded(&mut image, inner, radius * 1.5, back);
+        }
+        if let Some(mut h) = self.highlight.filter(|h| h.spot.in_panel) {
+            let origin = [r.left, r.top, r.left, r.top];
+            for (edge, by) in h.spot.edges.iter_mut().zip(origin) {
+                *edge -= by as f32;
+            }
+            h.draw(&mut image, radius);
+        }
+        let icon = self.px(ICON);
+        for (index, cell) in &panel.cells {
+            let x = (cell.left + cell.right - icon) / 2 - r.left;
+            let y = (cell.top + cell.bottom - icon) / 2 - r.top;
+            tray::with_icons(|icons| {
+                let Some(source) = icons.get(*index).and_then(|i| i.icon.as_ref()) else {
+                    return;
+                };
+                let k = icon as f32 / source.width() as f32;
+                image.draw_pixmap(
+                    0,
+                    0,
+                    source.as_ref(),
+                    &PixmapPaint {
+                        quality: FilterQuality::Bicubic,
+                        ..Default::default()
+                    },
+                    Transform::from_row(k, 0.0, 0.0, k, x as f32, y as f32),
+                    None,
+                );
+            });
+        }
+        Some(image)
     }
 
     /// Moves the background effect to where the bar is now.
@@ -1267,7 +1307,7 @@ fn title_room(width: i32, widths: &[i32], zone: usize, pad: i32) -> i32 {
 }
 
 /// Trims `text` with an ellipsis until `fits` accepts it.
-fn ellipsize(text: &str, fits: impl Fn(&str) -> bool) -> String {
+pub fn ellipsize(text: &str, fits: impl Fn(&str) -> bool) -> String {
     if fits(text) {
         return text.to_string();
     }
@@ -1387,6 +1427,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             WM_APP_MEDIA => {
                 bar.track = media::current();
                 bar.sync_equalizer();
+                bar.redraw();
+            }
+            WM_APP_FRAME => {
+                if let Some(frames) = &bar.frames {
+                    frames.next();
+                }
+                if bar.panel_motion.done() {
+                    bar.frames = None;
+                    bar.ghost = None;
+                }
                 bar.redraw();
             }
             WM_APP_LEVELS => bar.animate_equalizer(),

@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 
+mod anim;
 mod animation;
 mod appbar;
 mod apps;
@@ -207,6 +208,7 @@ fn main() {
     window::init_dpi_awareness();
 
     let config = config::load();
+    anim::set_enabled(config.animations);
     let items = taskbar::scan(&config);
     let dpi = window::system_dpi();
 

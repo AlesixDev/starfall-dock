@@ -703,6 +703,7 @@ fn apply_config(state: &mut AppState, next: Config) {
         return;
     }
     crate::util::dbg_log!("config: {next:?}");
+    crate::anim::set_enabled(next.animations);
     crate::settings::refresh();
     let geometry = |c: &Config| {
         let sizes = [c.icon_size, c.dock_gap, c.dock_zoom, c.dock_margin];

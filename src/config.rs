@@ -193,6 +193,8 @@ pub struct Config {
     pub text_color: String,
     /// Thin line around the bars.
     pub borders: bool,
+    /// Menus and panels open and close smoothly.
+    pub animations: bool,
 }
 
 impl Default for Config {
@@ -233,6 +235,7 @@ impl Default for Config {
             topbar_color: "#18181c".to_string(),
             text_color: "#ebebf0".to_string(),
             borders: true,
+            animations: true,
         }
     }
 }

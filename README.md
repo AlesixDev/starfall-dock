@@ -114,6 +114,7 @@ Click the dock icon in the tray, or choose **Ajustes…** in the dock menu, to c
 | `dock_color`, `topbar_color` | `"#18181c"` | Background colors |
 | `text_color` | `"#ebebf0"` | Text and icons of the top bar |
 | `borders` | `true` | Thin line around the bars |
+| `animations` | `true` | Menus and panels open and close smoothly. Also off when Windows has its animations off |
 | `tooltip_delay_ms` | `500` | Delay before a tooltip appears, up to 5000 |
 
 ## <img src=".github/icons/life-buoy.svg" width="20" height="20" alt="" /> Troubleshooting

@@ -2,10 +2,11 @@
 
 use std::cell::Cell;
 
-use tiny_skia::{Color, Pixmap, Rect};
+use tiny_skia::{Color, FilterQuality, Pixmap, PixmapPaint, Rect, Transform};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, EndPaint, InvalidateRect, PAINTSTRUCT, SRCCOPY, ScreenToClient,
+    UpdateWindow,
 };
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -14,13 +15,15 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_DROPSHADOW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA,
-    GetWindowLongPtrW, HTCAPTION, HTCLIENT, IDC_ARROW, LoadCursorW, RegisterClassW, SW_SHOW,
-    SetForegroundWindow, SetWindowLongPtrW, ShowWindow, WM_CAPTURECHANGED, WM_ERASEBKGND,
-    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCDESTROY, WM_NCHITTEST, WM_PAINT,
-    WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    GetWindowLongPtrW, GetWindowRect, HTCAPTION, HTCLIENT, IDC_ARROW, LoadCursorW, RegisterClassW,
+    SW_SHOW, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, WM_CAPTURECHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCDESTROY, WM_NCHITTEST, WM_PAINT, WNDCLASSW, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::w;
 
+use crate::anim::{Frames, Motion, WM_APP_FRAME, fade, lerp};
 use crate::config::{self, Config, Module, ZONES};
 use crate::highlight::hover_color;
 use crate::render::{WHITE, fill_rounded};
@@ -42,6 +45,9 @@ const CAPTION_H: f32 = 26.0;
 const CHIP_H: f32 = 28.0;
 const CHIP_GAP: f32 = 6.0;
 const CLOSE: &str = "\u{E8BB}";
+const OPEN_MS: u64 = 220;
+const CLOSE_MS: u64 = 130;
+const SLIDE_MS: u64 = 260;
 const DIMMED: [u8; 3] = [150, 150, 158];
 const DARK: [u8; 3] = [24, 24, 28];
 
@@ -346,6 +352,11 @@ static TABS: [(&str, &[Row]); 5] = [
                 field: |c| &mut c.hide_in_games,
             },
             Row::Autostart,
+            Row::Toggle {
+                label: "Animaciones",
+                key: "animations",
+                field: |c| &mut c.animations,
+            },
             Row::Reset,
         ],
     ),
@@ -434,6 +445,16 @@ struct Settings {
     hsv: [f32; 3],
     /// Reset was pressed once.
     confirm: bool,
+    /// From hidden (0) to open (1).
+    motion: Motion,
+    closing: bool,
+    /// Part of the content that is cut off, on the left and on top.
+    offset: (i32, i32),
+    /// Change of tab, from 0 to 1, and the tab it comes from.
+    slide: Motion,
+    from_tab: usize,
+    /// Runs only while something moves.
+    frames: Option<Frames>,
 }
 
 thread_local! {
@@ -446,6 +467,11 @@ pub fn open(dock: HWND) {
     if !current.is_invalid() {
         unsafe {
             let _ = SetForegroundWindow(current);
+            let ptr = GetWindowLongPtrW(current, GWLP_USERDATA) as *mut Settings;
+            // SAFETY: same thread and same pointer the `WndProc` uses.
+            if let Some(settings) = ptr.as_mut() {
+                settings.show(true);
+            }
         }
         return;
     }
@@ -482,6 +508,8 @@ pub fn open(dock: HWND) {
         };
         settings.hwnd = hwnd;
         settings.acrylic = crate::menu::decorate(hwnd);
+        settings.frames = Some(Frames::start(hwnd));
+        settings.frame();
         SetWindowLongPtrW(
             hwnd,
             GWLP_USERDATA,
@@ -596,6 +624,12 @@ impl Settings {
             drag: None,
             hsv: [0.0; 3],
             confirm: false,
+            motion: Motion::ease(0.0, 1.0, OPEN_MS),
+            closing: false,
+            offset: (0, 0),
+            slide: Motion::ease(1.0, 1.0, 0),
+            from_tab: 0,
+            frames: None,
         })
     }
 
@@ -890,7 +924,67 @@ impl Settings {
         refresh();
     }
 
+    /// Opens or closes with an animation, also halfway through the opposite.
+    fn show(&mut self, open: bool) {
+        if open != self.closing {
+            return;
+        }
+        self.closing = !open;
+        let (to, ms) = if open {
+            (1.0, OPEN_MS)
+        } else {
+            (0.0, CLOSE_MS)
+        };
+        self.motion = if open {
+            Motion::ease(self.motion.value(), to, ms)
+        } else {
+            Motion::leave(self.motion.value(), to, ms)
+        };
+        self.frames = Some(Frames::start(self.hwnd));
+    }
+
+    /// `false` if it finished closing.
+    fn frame(&mut self) -> bool {
+        if let Some(frames) = &self.frames {
+            frames.next();
+        }
+        let settled = self.motion.done();
+        if settled && self.closing {
+            return false;
+        }
+        let p = self.motion.value();
+        let size = |full: i32| (full as f32 * lerp(0.92, 1.0, p)).round() as i32;
+        let (w, h) = (size(self.width), size(self.height));
+        let offset = ((self.width - w) / 2, (self.height - h) / 2);
+        let mut r = RECT::default();
+        unsafe {
+            if offset != self.offset || !settled {
+                let _ = GetWindowRect(self.hwnd, &mut r);
+                // From where it is now: it may have been moved.
+                let (x, y) = if self.offset == (0, 0) && r.right - r.left == self.width {
+                    (r.left, r.top)
+                } else {
+                    (r.left - self.offset.0, r.top - self.offset.1)
+                };
+                self.offset = offset;
+                let flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS;
+                let _ = SetWindowPos(self.hwnd, None, x + offset.0, y + offset.1, w, h, flags);
+            }
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+            let _ = UpdateWindow(self.hwnd);
+        }
+        if settled && self.slide.done() {
+            self.frames = None;
+        }
+        true
+    }
+
     fn open_tab(&mut self, tab: usize) {
+        if tab != self.tab {
+            self.from_tab = self.tab;
+            self.slide = Motion::ease(0.0, 1.0, SLIDE_MS);
+            self.frames = Some(Frames::start(self.hwnd));
+        }
         self.tab = tab;
         self.rects = row_rects(self.rows(), self.scale, self.width);
         self.confirm = false;
@@ -1034,14 +1128,38 @@ impl Settings {
             rgb(DARK)
         });
         self.draw_header(&mut pixmap);
+        // While changing tabs the rows come in from the side, on their own layer.
+        let slide = self.slide.value();
+        let mut layer = (slide < 1.0)
+            .then(|| Pixmap::new(self.width as u32, self.height as u32))
+            .flatten();
+        let target = layer.as_mut().unwrap_or(&mut pixmap);
         for (index, row) in self.rows().iter().enumerate() {
-            self.draw_row(&mut pixmap, index, row, &mut config);
+            self.draw_row(target, index, row, &mut config);
         }
         if let Some(board) = self.board(&config) {
-            self.draw_board(&mut pixmap, &board);
+            self.draw_board(target, &board);
+        }
+        if let Some(layer) = layer {
+            let side = if self.tab > self.from_tab { 1.0 } else { -1.0 };
+            let x = side * (1.0 - slide) * 28.0 * self.scale;
+            let paint = PixmapPaint {
+                opacity: slide,
+                quality: FilterQuality::Bilinear,
+                ..Default::default()
+            };
+            let place = Transform::from_translate(x, 0.0);
+            pixmap.draw_pixmap(0, 0, layer.as_ref(), &paint, place, None);
         }
         self.pixmap = pixmap;
-        self.dib.blit(&self.pixmap);
+        let shown = self.motion.value();
+        if self.acrylic && shown < 1.0 {
+            let mut faded = self.pixmap.clone();
+            fade(&mut faded, shown);
+            self.dib.blit(&faded);
+        } else {
+            self.dib.blit(&self.pixmap);
+        }
     }
 
     fn label(&self, pixmap: &mut Pixmap, text: &str, x: i32, mid: i32, color: [u8; 3]) {
@@ -1080,10 +1198,20 @@ impl Settings {
         }
         let x = (close.left + close.right - self.text.measure(Font::Icon, CLOSE).0) / 2;
         self.text.draw(pixmap, Font::Icon, CLOSE, x, mid, WHITE);
+        // The mark slides from the previous tab.
+        let (from, to) = (self.tab_rect(self.from_tab), self.tab_rect(self.tab));
+        let slide = self.slide.value();
+        let edge = |from: i32, to: i32| lerp(from as f32, to as f32, slide).round() as i32;
+        let mark = RECT {
+            left: edge(from.left, to.left),
+            right: edge(from.right, to.right),
+            ..to
+        };
+        self.button(pixmap, &mark, white(40));
         for (i, (label, _)) in TABS.iter().enumerate() {
             let r = self.tab_rect(i);
             if i == self.tab {
-                self.button(pixmap, &r, white(40));
+                // Already marked.
             } else if self.active == Some(Spot::Tab(i)) {
                 self.button(pixmap, &r, hover_color(0.6));
             }
@@ -1291,10 +1419,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 let mut ps = PAINTSTRUCT::default();
                 let hdc = BeginPaint(hwnd, &mut ps);
                 let (w, h) = (settings.width, settings.height);
-                let _ = BitBlt(hdc, 0, 0, w, h, Some(settings.dib.hdc), 0, 0, SRCCOPY);
+                let (x, y) = settings.offset;
+                let _ = BitBlt(hdc, 0, 0, w, h, Some(settings.dib.hdc), x, y, SRCCOPY);
                 let _ = EndPaint(hwnd, &ps);
             }
             WM_ERASEBKGND => return LRESULT(1),
+            WM_APP_FRAME => {
+                if !settings.frame() {
+                    // `settings` is gone afterwards.
+                    close();
+                }
+            }
             // The header moves the window.
             WM_NCHITTEST => {
                 let mut pt = POINT { x, y };
@@ -1317,8 +1452,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     return LRESULT(0);
                 }
                 match settings.hit(x, y) {
-                    // `settings` is gone afterwards.
-                    Some(Spot::Close) => close(),
+                    Some(Spot::Close) => settings.show(false),
                     Some(Spot::Tab(tab)) => settings.open_tab(tab),
                     Some(Spot::Row(index)) => settings.press_row(index, Some((x, y))),
                     _ => {}
@@ -1328,7 +1462,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 settings.end_drag();
             }
             WM_KEYDOWN => match VIRTUAL_KEY(wparam.0 as u16) {
-                VK_ESCAPE => close(),
+                VK_ESCAPE => settings.show(false),
                 key => settings.on_key(key),
             },
             WM_NCDESTROY => {
