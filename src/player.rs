@@ -1,4 +1,5 @@
-//! Card with the current song. It grows out of the title in the top bar.
+//! Card with the current song. The song in the bar turns into it: one black
+//! shape that grows, like the island of the iPhone.
 
 use std::cell::Cell;
 
@@ -10,7 +11,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetCursorPos,
-    GetForegroundWindow, GetWindowLongPtrW, IDC_ARROW, LoadCursorW, RegisterClassW,
+    GetForegroundWindow, GetWindowLongPtrW, HWND_TOPMOST, IDC_ARROW, LoadCursorW, RegisterClassW,
     SW_SHOWNOACTIVATE, SetTimer, SetWindowLongPtrW, ShowWindow, WM_CAPTURECHANGED, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCDESTROY, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
@@ -23,7 +24,7 @@ use crate::media::{self, Track};
 use crate::render::{WHITE, draw_image, fill_rounded, stroke_rounded};
 use crate::text::{Font, TextRenderer};
 use crate::topbar::{ellipsize, pressed_since_last_call};
-use crate::util::unpack_point;
+use crate::util::{set_z, unpack_point};
 use crate::window::DibSection;
 
 const WIDTH: f32 = 360.0;
@@ -31,8 +32,16 @@ const HEIGHT: f32 = 178.0;
 const PAD: f32 = 18.0;
 const RADIUS: f32 = 26.0;
 const ART: f32 = 72.0;
-/// Gap to the bar.
+/// Gap to the edges of the screen.
 const GAP: f32 = 8.0;
+/// The same as in the bar.
+const BAR_PAD: f32 = 8.0;
+const BAR_COVER: f32 = 20.0;
+/// Empty columns before the title: `draw_image` repeats the one at the edge.
+const NAME_X: i32 = 2;
+const EQ_W: f32 = 23.0;
+const EQ_H: f32 = 16.0;
+const TITLE_SCALE: f32 = 1.16;
 /// Around the card, for the shadow and for growing past its size.
 const MARGIN: f32 = 28.0;
 const PROGRESS_Y: f32 = 110.0;
@@ -40,16 +49,20 @@ const TIME_W: f32 = 42.0;
 const BUTTONS_Y: f32 = 147.0;
 const BUTTON_GAP: f32 = 64.0;
 const BUTTON: f32 = 40.0;
+/// The area that can be pressed is larger than the circle.
+const BUTTON_H: f32 = 52.0;
 const DIMMED: [u8; 3] = [165, 165, 172];
 const NOTE: &str = "\u{E8D6}";
 
 const TIMER_WATCH: usize = 1;
 const WATCH_MS: u32 = 40;
-const OPEN_MS: u64 = 520;
-const CLOSE_MS: u64 = 240;
+const OPEN_MS: u64 = 480;
+const CLOSE_MS: u64 = 320;
 
 thread_local! {
     static WINDOW: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
+    /// The song is in the card and the bar leaves its place empty.
+    static ACTIVE: Cell<bool> = const { Cell::new(false) };
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -70,14 +83,22 @@ struct Player {
     origin: (i32, i32),
     canvas: Pixmap,
     dib: DibSection,
-    /// The card at full size, without its background.
+    /// The card at full size, without its background, cover and equalizer.
     content: Pixmap,
+    /// The title as it is in the bar.
+    name: Pixmap,
+    /// Last frame without the equalizer, once the card is still.
+    base: Option<Pixmap>,
+    /// Top left corner of the card in the last frame.
+    corner: (i32, i32),
     text: TextRenderer,
     title: TextRenderer,
     icons: TextRenderer,
+    /// Like the text of the bar.
+    small: TextRenderer,
     track: Track,
     levels: [u8; equalizer::BANDS],
-    /// From the title (0) to the card (1).
+    /// From the bar (0) to the card (1).
     motion: Motion,
     frames: Option<Frames>,
     closing: bool,
@@ -97,25 +118,39 @@ fn with_player<R>(f: impl FnOnce(&mut Player) -> R) -> Option<R> {
     unsafe { ptr.as_mut() }.map(f)
 }
 
+/// Including while it closes.
+pub fn is_active() -> bool {
+    ACTIVE.get()
+}
+
+/// Puts the card back over the bar.
+pub fn raise() {
+    let hwnd = WINDOW.get();
+    if !hwnd.is_invalid() {
+        set_z(hwnd, HWND_TOPMOST);
+    }
+}
+
 pub fn is_open() -> bool {
     with_player(|p| !p.closing).unwrap_or(false)
 }
 
 /// Opens the card from `anchor`, the song in the bar in screen coordinates, or
 /// closes it.
-pub fn toggle(anchor: RECT, dpi: u32) {
+pub fn toggle(anchor: RECT, dpi: u32, bar_text: f32) {
     let open = with_player(|p| {
         p.close(!p.closing);
     });
     if open.is_none()
         && let Some(track) = media::current()
     {
-        create(anchor, dpi, track);
+        create(anchor, dpi, bar_text, track);
     }
 }
 
 /// Right away, without animation.
 pub fn destroy() {
+    ACTIVE.set(false);
     let hwnd = WINDOW.replace(HWND::default());
     if !hwnd.is_invalid() {
         unsafe {
@@ -140,13 +175,13 @@ pub fn set_levels(levels: [u8; equalizer::BANDS]) {
         p.levels = levels;
         // The next frame draws them anyway.
         if p.frames.is_none() {
-            p.redraw();
+            p.present_levels();
         }
     });
 }
 
-fn create(anchor: RECT, dpi: u32, track: Track) {
-    let Some(mut player) = Player::new(anchor, dpi, track) else {
+fn create(anchor: RECT, dpi: u32, bar_text: f32, track: Track) {
+    let Some(mut player) = Player::new(anchor, dpi, bar_text, track) else {
         return;
     };
     unsafe {
@@ -184,6 +219,7 @@ fn create(anchor: RECT, dpi: u32, track: Track) {
             Box::into_raw(Box::new(player)) as isize,
         );
         WINDOW.set(hwnd);
+        ACTIVE.set(true);
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         // Discards the click that opened it.
         pressed_since_last_call();
@@ -204,21 +240,8 @@ fn minutes(seconds: i64) -> String {
     }
 }
 
-/// Black with a touch of the cover.
-fn tint(art: Option<&Pixmap>) -> [u8; 3] {
-    let mut sum = [0u32; 3];
-    let pixels = art.map_or(&[][..], |a| a.pixels());
-    for p in pixels {
-        for (s, c) in sum.iter_mut().zip([p.red(), p.green(), p.blue()]) {
-            *s += c as u32;
-        }
-    }
-    let count = pixels.len().max(1) as u32;
-    sum.map(|s| (14 + s / count / 5) as u8)
-}
-
 impl Player {
-    fn new(anchor: RECT, dpi: u32, track: Track) -> Option<Player> {
+    fn new(anchor: RECT, dpi: u32, bar_text: f32, track: Track) -> Option<Player> {
         let scale = dpi as f32 / 96.0;
         let px = |logical: f32| (logical * scale).round() as i32;
         let screen = crate::appbar::monitor_rect();
@@ -227,7 +250,8 @@ impl Player {
         let left = ((anchor.left + anchor.right - width) / 2)
             .min(screen.right - width - gap)
             .max(screen.left + gap);
-        let top = anchor.bottom + gap;
+        // It stays over the bar: it is the song itself that grows.
+        let top = anchor.top.max(screen.top + gap);
         let origin = (left.min(anchor.left) - margin, anchor.top - margin);
         let local = |r: RECT| RECT {
             left: r.left - origin.0,
@@ -251,8 +275,12 @@ impl Player {
             canvas: Pixmap::new(w as u32, h as u32)?,
             dib: DibSection::new(w, h, dpi)?,
             content: Pixmap::new(width as u32, height as u32)?,
+            name: Pixmap::new(width as u32, px(30.0) as u32)?,
+            base: None,
+            corner: (0, 0),
             text: TextRenderer::new(width, px(30.0), scale * 0.94)?,
-            title: TextRenderer::new(width, px(30.0), scale * 1.16)?,
+            title: TextRenderer::new(width, px(30.0), scale * TITLE_SCALE)?,
+            small: TextRenderer::new(width, px(30.0), scale * bar_text)?,
             icons: TextRenderer::new(px(BUTTON), px(BUTTON), scale * 1.5)?,
             track,
             levels: [0; equalizer::BANDS],
@@ -319,6 +347,16 @@ impl Player {
         }
     }
 
+    /// The song in the bar, up to the edges of the bar.
+    fn anchor_area(&self) -> RECT {
+        let more = self.px(4.0);
+        RECT {
+            top: self.anchor.top - more,
+            bottom: self.anchor.bottom + more,
+            ..self.anchor
+        }
+    }
+
     /// Left and right ends of the progress.
     fn track_ends(&self) -> (i32, i32) {
         let side = PAD + TIME_W;
@@ -327,10 +365,23 @@ impl Player {
 
     fn hit(&self, lparam: LPARAM) -> Option<Spot> {
         let (x, y) = unpack_point(lparam);
-        let at = (x - self.card.left, y - self.card.top);
+        let at = (x - self.corner.0, y - self.corner.1);
+        let (more_x, more_y) = (
+            self.px((BUTTON_GAP - BUTTON) / 2.0),
+            self.px((BUTTON_H - BUTTON) / 2.0),
+        );
         let button = [Spot::Previous, Spot::Play, Spot::Next]
             .into_iter()
-            .find(|&spot| contains(&self.button(spot), at));
+            .find(|&spot| {
+                let r = self.button(spot);
+                let area = RECT {
+                    left: r.left - more_x,
+                    top: r.top - more_y,
+                    right: r.right + more_x,
+                    bottom: r.bottom + more_y,
+                };
+                contains(&area, at)
+            });
         let (left, right) = self.track_ends();
         let progress = RECT {
             left: left - self.px(6.0),
@@ -379,6 +430,8 @@ impl Player {
         self.pressed = self.hit(lparam);
         if self.pressed == Some(Spot::Progress) {
             self.seek = Some(self.fraction(lparam));
+        }
+        if self.pressed.is_some() {
             unsafe { SetCapture(self.hwnd) };
         }
         self.redraw();
@@ -388,9 +441,6 @@ impl Player {
         let pressed = self.pressed.take();
         if let (Some(to), Some((_, length))) = (self.seek.take(), media::timeline()) {
             media::seek(to as f64 * length);
-            unsafe {
-                let _ = ReleaseCapture();
-            }
         } else if pressed == self.hit(lparam) {
             match pressed {
                 Some(Spot::Previous) => media::previous(),
@@ -398,6 +448,9 @@ impl Player {
                 Some(Spot::Next) => media::next(),
                 _ => {}
             }
+        }
+        unsafe {
+            let _ = ReleaseCapture();
         }
         self.redraw();
     }
@@ -412,7 +465,7 @@ impl Player {
         };
         let at = (pt.x - self.origin.0, pt.y - self.origin.1);
         // A click on the title closes it too, but from the bar.
-        let inside = contains(&self.card, at) || contains(&self.anchor, at);
+        let inside = contains(&self.card, at) || contains(&self.anchor_area(), at);
         let switched = !foreground.is_invalid() && foreground != self.foreground;
         if escape || switched || (clicked && !inside && self.seek.is_none()) {
             self.close(true);
@@ -436,7 +489,21 @@ impl Player {
 
     fn redraw(&mut self) {
         self.draw_content();
+        self.draw_name();
         self.present();
+    }
+
+    fn draw_name(&mut self) {
+        self.name.fill(Color::TRANSPARENT);
+        let width = (self.anchor.right - self.anchor.left) as f32;
+        let used = (BAR_PAD * 4.0 + BAR_COVER + EQ_W) * self.scale;
+        let room = (width - used).ceil() as i32 + 1;
+        let fits = |s: &str| self.small.measure(Font::Text, s).0 <= room;
+        let name = ellipsize(&self.track.title, fits);
+        let color = if self.track.playing { WHITE } else { DIMMED };
+        let middle = self.name.height() as i32 / 2;
+        self.small
+            .draw(&mut self.name, Font::Text, &name, NAME_X, middle, color);
     }
 
     fn draw_content(&mut self) {
@@ -448,31 +515,23 @@ impl Player {
         let buttons = [Spot::Previous, Spot::Play, Spot::Next].map(|b| (b, self.button(b)));
         let (left, right) = self.track_ends();
         let (mid, width) = (self.px(PROGRESS_Y), self.px(WIDTH));
-        let (title_y, artist_y) = (pad + art / 2 - self.px(10.0), pad + art / 2 + self.px(12.0));
-        let eq_x = width - pad - self.px(23.0);
+        let artist_y = pad + art / 2 + self.px(12.0);
+        let eq_x = width - pad - self.px(EQ_W);
         let length = media::timeline().map(|(_, length)| length as i64);
         let x = pad + art + self.px(14.0);
         let room = eq_x - x - self.px(10.0);
         let fit = |r: &TextRenderer, t: &str| ellipsize(t, |s| r.measure(Font::Text, s).0 <= room);
         let name = fit(&self.title, &self.track.title);
         let artist = fit(&self.text, &self.track.artist);
+        let title_y = self.title_y().round() as i32;
         let c = &mut self.content;
         c.fill(Color::TRANSPARENT);
         if artist.is_empty() {
-            let y = (title_y + artist_y) / 2;
-            self.title.draw(c, Font::Text, &name, x, y, WHITE);
+            self.title
+                .draw(c, Font::Text, &name, x, pad + art / 2, WHITE);
         } else {
             self.title.draw(c, Font::Text, &name, x, title_y, WHITE);
             self.text.draw(c, Font::Text, &artist, x, artist_y, DIMMED);
-        }
-
-        let (bar, step, full) = (3.0 * s, 5.0 * s, 18.0 * s);
-        for (level, i) in self.levels.iter().zip(0..) {
-            let level = if playing { *level as f32 } else { 0.0 };
-            let h = lerp(bar, full, level / equalizer::FULL as f32);
-            let (x, y) = (eq_x as f32 + i as f32 * step, title_y as f32 - h / 2.0);
-            let color = white(if playing { 255 } else { 110 });
-            fill(c, x, y, bar, h, bar / 2.0, color);
         }
 
         // It gets thicker under the mouse, as if to be grabbed.
@@ -512,70 +571,146 @@ impl Player {
         }
     }
 
+    /// Middle of the title and of the equalizer, inside the card.
+    fn title_y(&self) -> f32 {
+        let middle = PAD + ART / 2.0;
+        let up = if self.track.artist.is_empty() {
+            0.0
+        } else {
+            10.0
+        };
+        (middle - up) * self.scale
+    }
+
     /// Puts the card on the screen at its current size.
     fn present(&mut self) {
         let p = self.motion.value();
+        let still = self.frames.is_none();
         let s = self.scale;
         let edges = |r: &RECT| [r.left, r.top, r.right, r.bottom].map(|v| v as f32);
         let (from, to) = (edges(&self.anchor), edges(&self.card));
-        let shape: [f32; 4] = std::array::from_fn(|i| lerp(from[i], to[i], p));
-        let [l, t, r, b] = shape;
+        let [l, t, r, b]: [f32; 4] = std::array::from_fn(|i| lerp(from[i], to[i], p));
+        self.corner = (l.round() as i32, t.round() as i32);
         let Some(rect) = Rect::from_ltrb(l, t, r, b) else {
             return;
         };
-        let radius = lerp((from[3] - from[1]) / 2.0, RADIUS * s, p.min(1.0));
-        // It comes out of the bar already formed, and melts into it.
-        let solid = (p * 5.0).clamp(0.0, 1.0);
-        let content = ((p - 0.35) / 0.5).clamp(0.0, 1.0);
+        let opening = p.clamp(0.0, 1.0);
+        let radius = lerp((from[3] - from[1]) / 2.0, RADIUS * s, opening);
+        // It melts into the bar at the very end.
+        let solid = (p * 8.0).clamp(0.0, 1.0);
         let canvas = &mut self.canvas;
         canvas.fill(Color::TRANSPARENT);
 
         for i in 1..=6 {
             let out = i as f32 * 3.0 * s;
-            let drop = 6.0 * s;
+            let drop = 5.0 * s;
             if let Some(shadow) = Rect::from_ltrb(l - out, t - out + drop, r + out, b + out + drop)
             {
-                let color = Color::from_rgba8(0, 0, 0, (9.0 * p.clamp(0.0, 1.0)) as u8);
+                let color = Color::from_rgba8(0, 0, 0, (10.0 * opening) as u8);
                 fill_rounded(canvas, shadow, radius + out, color);
             }
         }
-        let [cr, cg, cb] = tint(self.track.art.as_deref());
-        let back = Color::from_rgba8(cr, cg, cb, (250.0 * solid) as u8);
+        let back = Color::from_rgba8(8, 8, 10, (255.0 * solid) as u8);
         fill_rounded(canvas, rect, radius, back);
         if let Some(inner) = rect.inset(0.5, 0.5) {
-            stroke_rounded(canvas, inner, radius, white((30.0 * solid) as u8), s);
+            stroke_rounded(canvas, inner, radius, white((26.0 * opening) as u8), s);
         }
 
-        // Everything grows with the card, and what does not fit is cut off.
-        let k = rect.width() / (to[2] - to[0]);
-        let place = Transform::from_row(k, 0.0, 0.0, k, l, t);
-        draw_image(canvas, &self.content, rect, radius, place, content);
+        // The title of the bar goes out first, and then the card comes in.
+        let leaving = (1.0 - p / 0.3).clamp(0.0, 1.0);
+        if leaving > 0.0 {
+            let x = l + (BAR_PAD * 2.0 + BAR_COVER) * s - NAME_X as f32;
+            let y = (from[1] + from[3]) / 2.0 + (t - from[1]) - self.name.height() as f32 / 2.0;
+            let place = Transform::from_translate(x.round(), y.round());
+            draw_image(canvas, &self.name, rect, radius, place, leaving);
+        }
+        let shown = ((p - 0.4) / 0.5).clamp(0.0, 1.0);
+        if shown > 0.0 {
+            // Together with the card, as if it was closer.
+            let k = if still {
+                1.0
+            } else {
+                rect.width() / (to[2] - to[0])
+            };
+            let place = Transform::from_row(k, 0.0, 0.0, k, l, t);
+            draw_image(canvas, &self.content, rect, radius, place, shown);
+        }
 
-        // The cover flies from the bar to its place.
-        let bar_h = from[3] - from[1];
-        let small = 20.0 * s;
-        let start = [from[0] + 8.0 * s, from[1] + (bar_h - small) / 2.0];
-        let end = [to[0] + PAD * s, to[1] + PAD * s];
-        let side = lerp(small, ART * s, p);
-        let (x, y) = (lerp(start[0], end[0], p), lerp(start[1], end[1], p));
-        let Some(spot) = Rect::from_xywh(x, y, side, side) else {
-            return;
-        };
-        let corner = lerp(4.0, 12.0, p.min(1.0)) * s;
-        if let Some(art) = &self.track.art {
-            let k = side / art.width() as f32;
-            let place = Transform::from_row(k, 0.0, 0.0, k, x, y);
-            draw_image(canvas, art, spot, corner, place, solid);
-        } else {
-            fill_rounded(canvas, spot, corner, white((26.0 * solid) as u8));
-            if p > 0.9 {
-                let w = self.icons.measure(Font::Icon, NOTE).0;
+        // The cover is the same one all along.
+        let bar_mid = (from[1] + from[3]) / 2.0;
+        let start = BAR_COVER * s;
+        let side = lerp(start, ART * s, p);
+        let x = l + lerp(BAR_PAD, PAD, p) * s;
+        let y = lerp(bar_mid - start / 2.0, to[1] + PAD * s, p);
+        let corner = lerp(3.6, 12.0, opening) * s;
+        if let Some(spot) = Rect::from_xywh(x, y, side, side) {
+            if let Some(art) = &self.track.art {
+                let k = side / art.width() as f32;
+                let place = Transform::from_row(k, 0.0, 0.0, k, x, y);
+                draw_image(canvas, art, spot, corner, place, 1.0);
+            } else {
+                fill_rounded(canvas, spot, corner, white(26));
+                let icons = if shown > 0.0 {
+                    &mut self.icons
+                } else {
+                    &mut self.small
+                };
+                let w = icons.measure(Font::Icon, NOTE).0;
                 let (x, y) = ((x + side / 2.0) as i32 - w / 2, (y + side / 2.0) as i32);
-                self.icons.draw(canvas, Font::Icon, NOTE, x, y, DIMMED);
+                icons.draw(canvas, Font::Icon, NOTE, x, y, DIMMED);
             }
         }
+        self.base = still.then(|| self.canvas.clone());
+        self.draw_levels();
         self.dib.blit(&self.canvas);
         self.dib.push_to(self.hwnd, self.origin.0, self.origin.1);
+    }
+
+    /// Left and middle of the equalizer, which also comes from the bar.
+    fn levels_place(&self) -> (f32, f32) {
+        let (p, s) = (self.motion.value(), self.scale);
+        let right = lerp(self.anchor.right as f32, self.card.right as f32, p);
+        let bar_mid = (self.anchor.top + self.anchor.bottom) as f32 / 2.0;
+        let mid = lerp(bar_mid, self.card.top as f32 + self.title_y(), p);
+        (right - (lerp(BAR_PAD, PAD, p) + EQ_W) * s, mid)
+    }
+
+    fn draw_levels(&mut self) {
+        let s = self.scale;
+        let (left, mid) = self.levels_place();
+        let (bar, step, full) = (3.0 * s, 5.0 * s, EQ_H * s);
+        let bright = if self.track.playing { 255.0 } else { 120.0 };
+        for (level, i) in self.levels.iter().zip(0..) {
+            let h = lerp(bar, full, *level as f32 / equalizer::FULL as f32);
+            let (x, y) = (left + i as f32 * step, mid - h / 2.0);
+            let color = white(bright as u8);
+            fill(&mut self.canvas, x, y, bar, h, bar / 2.0, color);
+        }
+    }
+
+    /// Only the equalizer: it changes up to 30 times per second.
+    fn present_levels(&mut self) {
+        let Some(base) = &self.base else {
+            self.present();
+            return;
+        };
+        let (left, mid) = self.levels_place();
+        let half = self.px(EQ_H) / 2 + 2;
+        let area = RECT {
+            left: left as i32 - 1,
+            top: mid as i32 - half,
+            right: left as i32 + self.px(EQ_W) + 2,
+            bottom: mid as i32 + half,
+        };
+        let stride = base.width() as usize * 4;
+        let (from, to) = (area.left as usize * 4, area.right as usize * 4);
+        for y in area.top as usize..area.bottom as usize {
+            let row = y * stride + from..y * stride + to;
+            self.canvas.data_mut()[row.clone()].copy_from_slice(&base.data()[row]);
+        }
+        self.draw_levels();
+        self.dib.blit_rows(&self.canvas, area.top, area.bottom);
+        self.dib.push_part(self.hwnd, &area);
     }
 }
 
@@ -600,6 +735,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             WM_APP_FRAME => {
                 if !player.frame() {
                     // `player` is gone afterwards.
+                    // The bar shows the song again first, so that it never blinks.
+                    ACTIVE.set(false);
+                    crate::topbar::song_back();
                     destroy();
                 }
             }
@@ -608,7 +746,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             WM_MOUSELEAVE => player.hover(None),
             WM_LBUTTONDOWN if !player.closing => player.on_press(lparam),
             WM_LBUTTONUP if !player.closing => player.on_release(lparam),
-            WM_CAPTURECHANGED => player.seek = None,
+            WM_CAPTURECHANGED => {
+                player.seek = None;
+                player.pressed = None;
+            }
             WM_NCDESTROY => {
                 WINDOW.set(HWND::default());
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
@@ -631,13 +772,5 @@ mod tests {
         assert_eq!(minutes(0), "0:00");
         assert_eq!(minutes(187), "3:07");
         assert_eq!(minutes(3_725), "1:02:05");
-    }
-
-    #[test]
-    fn the_background_stays_dark() {
-        assert_eq!(tint(None), [14; 3]);
-        let mut art = Pixmap::new(4, 4).unwrap();
-        art.fill(Color::WHITE);
-        assert_eq!(tint(Some(&art)), [65; 3]);
     }
 }

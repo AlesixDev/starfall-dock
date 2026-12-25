@@ -290,6 +290,7 @@ pub fn set_hidden(hidden: bool) {
         bar.close_panel();
         bar.ghost = None;
         player::destroy();
+        bar.redraw();
     }
     let show = if hidden { SW_HIDE } else { SW_SHOWNOACTIVATE };
     unsafe {
@@ -297,6 +298,15 @@ pub fn set_hidden(hidden: bool) {
     }
     bar.sync_backdrop();
     bar.sync_equalizer();
+}
+
+/// The card is gone: the song goes back to its place.
+pub fn song_back() {
+    let ptr = unsafe { GetWindowLongPtrW(BAR.get(), GWLP_USERDATA) } as *mut Topbar;
+    // SAFETY: same as in `configure`.
+    if let Some(bar) = unsafe { ptr.as_mut() } {
+        bar.redraw();
+    }
 }
 
 /// Another window was activated: its title must not wait for the next tick.
@@ -506,6 +516,9 @@ impl Topbar {
             HWND_TOPMOST
         };
         set_z(self.hwnd, after);
+        if !self.fullscreen {
+            player::raise();
+        }
     }
 
     /// Each zone keeps its place: the left one grows to the right, the right one
@@ -671,7 +684,7 @@ impl Topbar {
     fn animate_equalizer(&mut self) {
         self.levels = equalizer::levels();
         player::set_levels(self.levels);
-        if self.animating || self.frames.is_some() {
+        if self.animating || self.frames.is_some() || player::is_active() {
             // The next highlight frame repaints everything, bars included.
             return;
         }
@@ -913,6 +926,9 @@ impl Topbar {
     /// The button under the mouse, which is where the highlight goes.
     fn highlight_target(&self) -> Option<Spot> {
         let kind = self.hovered?;
+        if kind == Kind::Item(Module::Media) && player::is_active() {
+            return None;
+        }
         if let Kind::Icon(index) = kind {
             let mut cells = self.panel.iter().flat_map(|p| &p.cells);
             return cells
@@ -1016,7 +1032,11 @@ impl Topbar {
         if let Some(h) = highlight.filter(|h| !h.spot.in_panel) {
             h.draw(pixmap, radius);
         }
+        let song_away = player::is_active();
         for seg in &self.segments {
+            if song_away && seg.kind == Kind::Item(Module::Media) {
+                continue;
+            }
             // With the panel open the arrow stays marked; what the highlight
             // already lightens is subtracted so they don't add up.
             if seg.kind == Kind::Item(Module::Tray)
@@ -1102,7 +1122,7 @@ impl Topbar {
             }
         }
 
-        if let Some(area) = self.eq_rect() {
+        if let Some(area) = self.eq_rect().filter(|_| !song_away) {
             self.draw_equalizer(&area);
         }
 
@@ -1249,7 +1269,10 @@ impl Topbar {
                         right: s.right,
                         bottom: self.top + self.bar_bottom() - inset,
                     };
-                    player::toggle(anchor, (self.scale * 96.0).round() as u32);
+                    let dpi = (self.scale * 96.0).round() as u32;
+                    player::toggle(anchor, dpi, self.config.text_scale());
+                    // The song leaves the bar.
+                    self.redraw();
                 }
             }
             Module::Previous => media::previous(),
@@ -1437,6 +1460,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     bar.fullscreen = lparam.0 != 0;
                     if bar.fullscreen {
                         player::destroy();
+                        bar.redraw();
                     }
                     bar.set_z();
                     bar.sync_backdrop();

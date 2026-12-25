@@ -154,7 +154,7 @@ impl Motion {
             Curve::Spring => {
                 // It has settled by the end.
                 const DAMPING: f32 = 6.4;
-                const FREQUENCY: f32 = 6.6;
+                const FREQUENCY: f32 = 5.0;
                 let (sin, cos) = (FREQUENCY * t).sin_cos();
                 1.0 - (-DAMPING * t).exp() * (cos + DAMPING / FREQUENCY * sin)
             }
