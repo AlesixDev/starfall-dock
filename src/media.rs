@@ -1,5 +1,5 @@
 use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -31,6 +31,9 @@ pub const WM_APP_MEDIA: u32 = WM_APP + 12;
 /// to carry incomplete data.
 const SETTLE: Duration = Duration::from_millis(120);
 
+/// How long an app has to answer to play or pause.
+const CONFIRM: Duration = Duration::from_millis(1_200);
+
 #[derive(Clone, PartialEq)]
 pub struct Track {
     pub title: String,
@@ -57,7 +60,7 @@ enum Event {
     Sessions,
     /// The song jumped, or the app reports where it is.
     Moved,
-    TogglePlay,
+    Play(bool),
     /// In seconds.
     Seek(f64),
     Previous,
@@ -135,9 +138,29 @@ pub fn seek(seconds: f64) {
 
 /// Pauses or resumes what is being shown.
 pub fn toggle_play() {
-    if let Some(worker) = WORKER.get() {
-        let _ = worker.send(Event::TogglePlay);
+    let Some(worker) = WORKER.get() else {
+        return;
+    };
+    // Shown right away: the app takes a while to confirm it, and a button that
+    // does not react gets pressed twice.
+    let play = match &mut *CURRENT.lock().unwrap_or_else(PoisonError::into_inner) {
+        Some(track) => {
+            track.playing = !track.playing;
+            track.playing
+        }
+        None => return,
+    };
+    let now = timeline();
+    if let (Some(t), Some((position, _))) = (
+        &mut *TIMELINE.lock().unwrap_or_else(PoisonError::into_inner),
+        now,
+    ) {
+        t.position = position;
+        t.at = Instant::now();
+        t.playing = play;
     }
+    let _ = worker.send(Event::Play(play));
+    notify();
 }
 
 pub fn previous() {
@@ -206,6 +229,20 @@ impl Drop for Watched {
     }
 }
 
+struct Asked {
+    play: bool,
+    at: Instant,
+    /// It was already asked for a second time.
+    again: bool,
+}
+
+fn is_playing(session: &Session) -> bool {
+    session
+        .GetPlaybackInfo()
+        .and_then(|info| info.PlaybackStatus())
+        .is_ok_and(|status| status == Status::Playing)
+}
+
 fn run(events: &Sender<Event>, inbox: &Receiver<Event>) -> Result<()> {
     unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok()? };
     let manager = Manager::RequestAsync()?.join()?;
@@ -222,11 +259,24 @@ fn run(events: &Sender<Event>, inbox: &Receiver<Event>) -> Result<()> {
 
     let mut watched: Vec<Watched> = Vec::new();
     let mut shown: Option<Session> = None;
-    while let Ok(first) = inbox.recv() {
+    // Play or pause was asked for and the app has not obeyed yet.
+    let mut asked: Option<Asked> = None;
+    loop {
+        let first = match &asked {
+            Some(a) => match inbox.recv_timeout(CONFIRM.saturating_sub(a.at.elapsed())) {
+                Err(RecvTimeoutError::Timeout) => Event::Moved,
+                Err(RecvTimeoutError::Disconnected) => break,
+                Ok(event) => event,
+            },
+            None => match inbox.recv() {
+                Ok(event) => event,
+                Err(_) => break,
+            },
+        };
         // Reading the song again brings its cover: not needed if it only moved.
         let mut only_moved = true;
         let mut handle = |event| {
-            only_moved &= matches!(event, Event::Moved | Event::Seek(_));
+            only_moved &= matches!(event, Event::Moved | Event::Seek(_) | Event::Play(_));
             match event {
                 Event::Changed | Event::Moved => {}
                 Event::Sessions => {
@@ -235,9 +285,18 @@ fn run(events: &Sender<Event>, inbox: &Receiver<Event>) -> Result<()> {
                         watched.extend(sessions.into_iter().map(|s| Watched::new(s, events)));
                     }
                 }
-                Event::TogglePlay => {
+                Event::Play(play) => {
                     if let Some(session) = &shown {
-                        let _ = session.TryTogglePlayPauseAsync();
+                        let _ = if play {
+                            session.TryPlayAsync()
+                        } else {
+                            session.TryPauseAsync()
+                        };
+                        asked = Some(Asked {
+                            play,
+                            at: Instant::now(),
+                            again: false,
+                        });
                     }
                 }
                 Event::Seek(seconds) => {
@@ -247,11 +306,13 @@ fn run(events: &Sender<Event>, inbox: &Receiver<Event>) -> Result<()> {
                     }
                 }
                 Event::Previous => {
+                    asked = None;
                     if let Some(session) = &shown {
                         let _ = session.TrySkipPreviousAsync();
                     }
                 }
                 Event::Next => {
+                    asked = None;
                     if let Some(session) = &shown {
                         let _ = session.TrySkipNextAsync();
                     }
@@ -264,6 +325,26 @@ fn run(events: &Sender<Event>, inbox: &Receiver<Event>) -> Result<()> {
 
         if !only_moved {
             shown = pick(&manager, &watched);
+        }
+        if let Some(a) = &mut asked {
+            let obeyed = shown.as_ref().is_none_or(|s| is_playing(s) == a.play);
+            if !obeyed && a.at.elapsed() < CONFIRM {
+                // What was asked for is already shown, and reading now would
+                // bring the state from before.
+                continue;
+            }
+            if !obeyed && !a.again {
+                // Some apps lose the order, or only understand this one.
+                crate::util::dbg_log!("media: play={} was not obeyed, again", a.play);
+                if let Some(session) = &shown {
+                    let _ = session.TryTogglePlayPauseAsync();
+                }
+                a.at = Instant::now();
+                a.again = true;
+                continue;
+            }
+            asked = None;
+            only_moved = false;
         }
         *TIMELINE.lock().unwrap_or_else(PoisonError::into_inner) =
             shown.as_ref().and_then(read_timeline);
@@ -361,6 +442,10 @@ fn publish(track: Option<Track>) {
         }
         *current = track;
     }
+    notify();
+}
+
+fn notify() {
     let hwnd = HWND(TARGET.load(Ordering::Acquire) as *mut _);
     if !hwnd.is_invalid() {
         unsafe {
