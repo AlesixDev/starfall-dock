@@ -1,7 +1,8 @@
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use toml_edit::{DocumentMut, Item, Value};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub autohide: bool,
@@ -58,46 +59,142 @@ pub fn load() -> Config {
     let Some(path) = config_path() else {
         return Config::default();
     };
-    if let Ok(text) = std::fs::read_to_string(&path)
-        && let Ok(cfg) = toml::from_str::<Config>(&text)
-    {
-        // `serde(default)` fills in what is missing in memory, but the file
-        // would still not mention it: an option added in a new version would
-        // stay invisible to anyone with an old config. If keys are missing, the
-        // file is rewritten with the user's values intact plus the missing
-        // ones.
-        if needs_rewrite(&text) {
-            let _ = write(&cfg);
+    match std::fs::read_to_string(&path) {
+        Ok(text) => {
+            // An option added in a new version would stay invisible to anyone
+            // with an old file: the missing keys are added to it.
+            if let Some(filled) = add_missing(&text) {
+                let _ = write(&path, &filled);
+            }
+            // A broken file is left alone, so that it can be fixed.
+            parse(&text).unwrap_or_default()
         }
-        return cfg;
+        Err(e) => {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                let _ = write(&path, &defaults().to_string());
+            }
+            Config::default()
+        }
     }
-    let cfg = Config::default();
-    let _ = write(&cfg);
-    cfg
 }
 
-/// Does the file have a different set of keys than `Config` defines today?
-/// Covers both directions: new keys the user lacks, and keys from old versions
-/// that no longer do anything and would only confuse.
-fn needs_rewrite(text: &str) -> bool {
-    let Ok(found) = toml::from_str::<toml::Table>(text) else {
-        return false;
-    };
-    let Ok(expected) = toml::Table::try_from(Config::default()) else {
-        return false;
-    };
-    expected.keys().any(|k| !found.contains_key(k))
-        || found.keys().any(|k| !expected.contains_key(k))
-}
-
-pub fn write(cfg: &Config) -> std::io::Result<()> {
+/// Changes a single key in the file, keeping the rest as the user wrote it.
+pub fn save(key: &str, value: bool) {
     let Some(path) = config_path() else {
-        return Ok(());
+        return;
     };
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => defaults().to_string(),
+        Err(_) => return,
+    };
+    let result = with_key(&text, key, value).map(|text| write(&path, &text));
+    if !matches!(result, Some(Ok(()))) {
+        crate::util::dbg_log!("config: no se pudo guardar {key}");
+    }
+}
+
+/// Each key is checked on its own: one bad value falls back to its default
+/// without dragging the others along.
+fn parse(text: &str) -> Option<Config> {
+    let found: toml::Table = toml::from_str(text).ok()?;
+    let mut config = Config::default();
+    for (key, value) in found {
+        let mut candidate = toml::Table::try_from(&config).ok()?;
+        candidate.insert(key.clone(), value);
+        match candidate.try_into() {
+            Ok(valid) => config = valid,
+            Err(e) => crate::util::dbg_log!("config: {key}: {e}"),
+        }
+    }
+    Some(config)
+}
+
+fn defaults() -> DocumentMut {
+    toml::to_string(&Config::default())
+        .ok()
+        .and_then(|text| text.parse().ok())
+        .unwrap_or_default()
+}
+
+/// `None` if nothing is missing or the text is not valid TOML.
+fn add_missing(text: &str) -> Option<String> {
+    let mut doc: DocumentMut = text.parse().ok()?;
+    let before = doc.len();
+    for (key, item) in defaults().iter() {
+        if !doc.contains_key(key) {
+            doc.insert(key, item.clone());
+        }
+    }
+    (doc.len() != before).then(|| doc.to_string())
+}
+
+fn with_key(text: &str, key: &str, value: bool) -> Option<String> {
+    let mut doc: DocumentMut = text.parse().ok()?;
+    let mut value = Value::from(value);
+    // Changed in place: inserting would lose the comments around it.
+    match doc.get_mut(key) {
+        Some(item) => {
+            if let Some(old) = item.as_value() {
+                *value.decor_mut() = old.decor().clone();
+            }
+            *item = Item::Value(value);
+        }
+        None => {
+            doc.insert(key, Item::Value(value));
+        }
+    }
+    Some(doc.to_string())
+}
+
+/// Through a temporary file: a crash halfway must not leave it truncated.
+fn write(path: &Path, text: &str) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let text = toml::to_string_pretty(cfg)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    std::fs::write(path, text)
+    let temp = path.with_extension("toml.tmp");
+    std::fs::write(&temp, text)?;
+    std::fs::rename(temp, path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_bad_value_does_not_reset_the_others() {
+        let config = parse("icon_size = \"64\"\nshow_trash = false\n").unwrap();
+        assert_eq!(config.icon_size, Config::default().icon_size);
+        assert!(!config.show_trash);
+    }
+
+    #[test]
+    fn broken_files_are_not_touched() {
+        assert_eq!(parse("icon_size = "), None);
+        assert_eq!(add_missing("icon_size = "), None);
+        assert_eq!(with_key("icon_size = ", "autohide", true), None);
+    }
+
+    #[test]
+    fn missing_keys_are_added_and_the_rest_is_kept() {
+        let text = "# mine\nicon_size = \"64\" # big\nother = 1\n";
+        let filled = add_missing(text).unwrap();
+        assert!(filled.starts_with(text));
+        assert!(filled.contains("autohide = true"));
+        assert_eq!(add_missing(&filled), None);
+    }
+
+    #[test]
+    fn saving_changes_one_key() {
+        let text = "# mine\nautohide = true # note\nicon_size = 64\n";
+        assert_eq!(
+            with_key(text, "autohide", false).unwrap(),
+            "# mine\nautohide = false # note\nicon_size = 64\n"
+        );
+    }
+
+    #[test]
+    fn accepts_a_byte_order_mark() {
+        assert_eq!(parse("\u{feff}icon_size = 64\n").unwrap().icon_size, 64);
+    }
 }

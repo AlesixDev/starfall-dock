@@ -814,7 +814,7 @@ unsafe fn run_menu(ptr: *mut AppState) {
         match hold_open(ptr, || crate::shell::show_dock_menu(hwnd, autohide)) {
             Some(crate::shell::MENU_TOGGLE_AUTOHIDE) => {
                 set_autohide(&mut *ptr, !autohide);
-                let _ = crate::config::write(&(*ptr).config);
+                crate::config::save("autohide", !autohide);
             }
             Some(crate::shell::MENU_EXIT) => {
                 let _ = DestroyWindow(hwnd);
@@ -827,7 +827,7 @@ unsafe fn run_menu(ptr: *mut AppState) {
                     crate::topbar::close();
                 }
                 (*ptr).config.show_topbar = show;
-                let _ = crate::config::write(&(*ptr).config);
+                crate::config::save("show_topbar", show);
             }
             Some(crate::shell::MENU_TOGGLE_AUTOSTART) => {
                 let enable = !crate::autostart::is_enabled();
@@ -844,7 +844,7 @@ unsafe fn run_menu(ptr: *mut AppState) {
                 }
                 let state = &mut *ptr;
                 state.config.hide_taskbar = hide;
-                let _ = crate::config::write(&state.config);
+                crate::config::save("hide_taskbar", hide);
                 relayout_window(state);
                 present(state);
             }

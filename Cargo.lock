@@ -213,6 +213,7 @@ dependencies = [
  "serde",
  "tiny-skia",
  "toml 0.8.23",
+ "toml_edit",
  "windows",
  "windows-core",
  "windows-numerics",
