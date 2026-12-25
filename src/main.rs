@@ -4,6 +4,7 @@ mod animation;
 mod appbar;
 mod apps;
 mod autostart;
+mod backdrop;
 mod config;
 mod drag;
 mod equalizer;
@@ -94,6 +95,9 @@ pub struct AppState {
     pub pixmap: Pixmap,
     pub dib: Option<window::DibSection>,
     pub text: Option<text::TextRenderer>,
+    /// Visible bar in window coordinates, as last drawn.
+    pub bar: Option<tiny_skia::Rect>,
+    pub backdrop: backdrop::Backdrop,
     pub dpi: u32,
     pub win_x: i32,
     pub win_y: i32,
@@ -134,6 +138,8 @@ impl AppState {
             pixmap: Pixmap::new(1, 1)?,
             dib: None,
             text: None,
+            bar: None,
+            backdrop: backdrop::Backdrop::default(),
             dpi,
             win_x: 0,
             win_y: 0,

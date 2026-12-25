@@ -94,6 +94,16 @@ Click the dock icon in the tray, or choose **Ajustes…** in the dock menu, to c
 | `icon_size` | `40` | Icon size at 100% scaling, from 16 to 256 |
 | `dock_opacity` | `78` | How solid the background of the dock is, from 0 (transparent) to 100 |
 | `topbar_opacity` | `78` | The same for the top bar |
+| `dock_margin` | `0` | Gap between the dock and the edge of the screen, up to 100 |
+| `topbar_height` | `30` | Height of the top bar, from 24 to 64 |
+| `topbar_style` | `"full"` | `"full"`, `"floating"` or `"islands"` |
+| `topbar_left` | `[]` | What goes on the left of the top bar, in order: `"media"`, `"tray"`, `"status"`, `"clock"` and `"power"`. Whatever is in no list is not shown |
+| `topbar_center` | `["media"]` | The same for the center |
+| `topbar_right` | `["tray", "status", "clock", "power"]` | The same for the right |
+| `clock_date` | `"ddd d MMM"` | [Date format](https://learn.microsoft.com/windows/win32/intl/day--month--year--and-era-format-pictures) of the clock, or empty for no date |
+| `clock_seconds` | `false` | Show the seconds |
+| `effect` | `"none"` | What is seen through the bars: `"none"`, `"blur"` or `"acrylic"` |
+| `color` | `"#18181c"` | Background color of both bars |
 | `tooltip_delay_ms` | `500` | Delay before a tooltip appears, up to 5000 |
 
 ## <img src=".github/icons/life-buoy.svg" width="20" height="20" alt="" /> Troubleshooting

@@ -326,7 +326,7 @@ pub fn compute_dock_rect(state: &mut AppState) -> (i32, i32, i32, i32) {
         // Only the visible bar is reserved, not the full height: the top ~55px
         // are room for the tooltip and for magnified icons to grow. Overlapping
         // a maximized window there is exactly how the macOS dock behaves.
-        crate::appbar::reserve(state, m.bar_h.ceil() as i32)
+        crate::appbar::reserve(state, (m.bar_h + m.margin).ceil() as i32)
     } else {
         None
     };
@@ -428,6 +428,21 @@ pub fn present(state: &mut AppState) {
     dib.blit(pixmap);
     dib.push_to(*hwnd, *win_x, *win_y);
     state.dirty = false;
+    sync_backdrop(state);
+}
+
+/// Moves the background effect to where the bar is now.
+fn sync_backdrop(state: &mut AppState) {
+    let bar = state.bar.filter(|_| !state.fullscreen_app).map(|r| RECT {
+        left: state.win_x + r.left().round() as i32,
+        top: state.win_y + r.top().round() as i32,
+        right: state.win_x + r.right().round() as i32,
+        bottom: state.win_y + r.bottom().round() as i32,
+    });
+    let effect = state.config.effect;
+    state
+        .backdrop
+        .update(state.hwnd, effect, bar.as_slice(), true);
 }
 
 /// On top of everything, unless there is a fullscreen app.
@@ -537,7 +552,8 @@ fn cancel_tooltip(state: &mut AppState) {
 /// window and leave the strip at alpha 0: invisible and, worse, unable to
 /// receive the `WM_MOUSEMOVE` that shows the dock again.
 fn hidden_offset(state: &AppState) -> f32 {
-    (Metrics::new(state).bar_h - REVEAL_PX).max(0.0)
+    let m = Metrics::new(state);
+    (m.bar_h + m.margin - REVEAL_PX).max(0.0)
 }
 
 fn sync_autohide_target(state: &mut AppState) {
@@ -644,6 +660,8 @@ fn apply_config(state: &mut AppState, next: Config) {
         == Config {
             dock_opacity: next.dock_opacity,
             topbar_opacity: next.topbar_opacity,
+            effect: next.effect,
+            color: next.color.clone(),
             ..state.config.clone()
         };
     if only_colors {
@@ -991,7 +1009,7 @@ unsafe fn run_item_menu(ptr: *mut AppState, index: usize) {
         let m = Metrics::new(state);
         let anchor = POINT {
             x: state.win_x + item.base_x as i32,
-            y: state.win_y + (state.win_h as f32 - m.bar_h) as i32,
+            y: state.win_y + m.bar_top(state.win_h as f32) as i32,
         };
         (
             state.hwnd,
@@ -1089,6 +1107,7 @@ fn on_appbar_notify(state: &mut AppState, notify: u32, entering: bool) {
         ABN_FULLSCREENAPP => {
             state.fullscreen_app = entering;
             set_z(state.hwnd, z_order(state));
+            sync_backdrop(state);
         }
         _ => {}
     }

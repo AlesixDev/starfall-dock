@@ -6,6 +6,7 @@ use tiny_skia::{
 };
 
 use crate::AppState;
+use crate::config::Effect;
 use crate::text::Font;
 
 /// Maximum magnification of an icon under the cursor.
@@ -19,8 +20,16 @@ pub const REVEAL_PX: f32 = 2.0;
 pub const WHITE: [u8; 3] = [235, 235, 240];
 
 /// Background of both bars.
-pub fn bar_color(alpha: u8) -> Color {
-    Color::from_rgba8(24, 24, 28, alpha)
+pub fn bar_color([r, g, b]: [u8; 3], alpha: u8) -> Color {
+    Color::from_rgba8(r, g, b, alpha)
+}
+
+/// Of both bars, at 96 DPI.
+pub fn corner_radius(effect: Effect) -> f32 {
+    match effect {
+        Effect::None => 12.0,
+        _ => crate::backdrop::RADIUS,
+    }
 }
 
 /// Geometry derived from config + DPI + item count. Cheap to compute, so it is
@@ -38,6 +47,8 @@ pub struct Metrics {
     pub tip_gap: f32,
     pub bar_h: f32,
     pub headroom: f32,
+    /// Gap below the bar.
+    pub margin: f32,
 }
 
 impl Metrics {
@@ -51,11 +62,12 @@ impl Metrics {
             pad: (8.0 * scale).round(),
             dot: (6.0 * scale).round(),
             sep: (1.0 * scale).max(1.0).round(),
-            radius: (12.0 * scale).round(),
+            radius: (corner_radius(state.config.effect) * scale).round(),
             tip_h: (22.0 * scale).round(),
             tip_gap: (6.0 * scale).round(),
             bar_h: 0.0,
             headroom: 0.0,
+            margin: (state.config.dock_margin_logical() * scale).round(),
         }
         .finish()
     }
@@ -67,7 +79,7 @@ impl Metrics {
     }
 
     pub fn window_height(&self) -> i32 {
-        (self.tip_h + self.tip_gap + self.headroom + self.bar_h).ceil() as i32
+        (self.tip_h + self.tip_gap + self.headroom + self.bar_h + self.margin).ceil() as i32
     }
 
     /// Window width: the base layout plus slack so the magnification fits
@@ -92,11 +104,11 @@ impl Metrics {
 
     /// Y of the icons' bottom edge (they grow upwards from here).
     pub fn icon_baseline(&self, window_height: f32) -> f32 {
-        window_height - self.pad - self.dot
+        window_height - self.margin - self.pad - self.dot
     }
 
     pub fn bar_top(&self, window_height: f32) -> f32 {
-        window_height - self.bar_h
+        window_height - self.margin - self.bar_h
     }
 }
 
@@ -157,6 +169,8 @@ pub fn draw(state: &mut AppState) {
     let bar_top = m.bar_top(h) + offset;
     let sep_index = separator_index(state);
     let alpha = crate::config::alpha(state.config.dock_opacity);
+    let color = bar_color(state.config.rgb(), alpha);
+    let autohide = state.config.autohide;
     let hidden = state.autohide.phase == crate::AutohidePhase::Hidden;
 
     // Disjoint fields: we have to destructure to paint on `pixmap` while
@@ -167,12 +181,14 @@ pub fn draw(state: &mut AppState) {
         icon_cache,
         tooltip,
         text: text_renderer,
+        bar,
         win_w,
         ..
     } = state;
     let win_w = *win_w as f32;
 
     pixmap.fill(Color::TRANSPARENT);
+    *bar = None;
     let (Some(first), Some(last)) = (items.first(), items.last()) else {
         return;
     };
@@ -190,12 +206,20 @@ pub fn draw(state: &mut AppState) {
         return;
     }
 
-    if let Some(rect) = Rect::from_ltrb(left, bar_top, right, h) {
-        fill_rounded(pixmap, rect, m.radius, bar_color(alpha));
+    let bottom = bar_top + m.bar_h;
+    // The mouse has to be able to cross the gap without the dock hiding again.
+    if autohide && let Some(rect) = Rect::from_ltrb(left, bottom, right, h) {
+        fill_rect(pixmap, rect, Color::from_rgba8(0, 0, 0, 1));
+    }
+    if let Some(rect) = Rect::from_ltrb(left, bar_top, right, bottom) {
+        *bar = Some(rect);
+        fill_rounded(pixmap, rect, m.radius, color);
         // 1px inner border: gives it the relief of the macOS dock without
         // needing blur or shadows.
-        if let Some(inner) = Rect::from_ltrb(left + 1.0, bar_top + 1.0, right - 1.0, h) {
-            stroke_rounded_top(
+        // Against the screen edge the bottom line stays out of sight.
+        let line = if m.margin > 0.0 { bottom - 1.0 } else { bottom };
+        if let Some(inner) = Rect::from_ltrb(left + 1.0, bar_top + 1.0, right - 1.0, line) {
+            stroke_rounded(
                 pixmap,
                 inner,
                 m.radius,
@@ -401,9 +425,8 @@ pub fn draw_rounded(pixmap: &mut Pixmap, image: &Pixmap, x: i32, y: i32, radius:
     }
 }
 
-/// Thin stroke along the rounded outline. Only the top edge is visible because
-/// the bar sits against the bottom of the screen.
-fn stroke_rounded_top(pixmap: &mut Pixmap, rect: Rect, radius: f32, color: Color, scale: f32) {
+/// Thin stroke along the rounded outline.
+pub fn stroke_rounded(pixmap: &mut Pixmap, rect: Rect, radius: f32, color: Color, scale: f32) {
     if let Some(path) = rounded_path(rect, radius) {
         let stroke = tiny_skia::Stroke {
             width: (1.0 * scale).max(1.0),

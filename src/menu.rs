@@ -247,14 +247,19 @@ pub fn decorate(hwnd: HWND) -> bool {
     enable_acrylic(hwnd)
 }
 
-/// Acrylic blur tinted with the black of the bars. The function is
-/// undocumented, so it is looked up at runtime and may be missing.
+/// Acrylic blur tinted with the black of the bars.
 fn enable_acrylic(hwnd: HWND) -> bool {
+    const ACRYLIC_BLUR_BEHIND: u32 = 4;
+    set_accent(hwnd, ACRYLIC_BLUR_BEHIND, 0xB41C_1818)
+}
+
+/// `color` is `0xAABBGGRR`. The function is undocumented, so it is looked up at
+/// runtime and may be missing.
+pub fn set_accent(hwnd: HWND, state: u32, color: u32) -> bool {
     #[repr(C)]
     struct AccentPolicy {
         state: u32,
         flags: u32,
-        /// `0xAABBGGRR`
         color: u32,
         animation: u32,
     }
@@ -266,7 +271,6 @@ fn enable_acrylic(hwnd: HWND) -> bool {
     }
     type SetAttribute = unsafe extern "system" fn(HWND, *mut AttributeData) -> i32;
     const ACCENT_POLICY: u32 = 19;
-    const ACRYLIC_BLUR_BEHIND: u32 = 4;
 
     unsafe {
         let Some(address) = GetModuleHandleW(w!("user32.dll"))
@@ -278,9 +282,9 @@ fn enable_acrylic(hwnd: HWND) -> bool {
         // SAFETY: the signature has been stable since Windows 10 1803.
         let set: SetAttribute = std::mem::transmute(address);
         let mut policy = AccentPolicy {
-            state: ACRYLIC_BLUR_BEHIND,
+            state,
             flags: 0,
-            color: 0xB41C_1818,
+            color,
             animation: 0,
         };
         let mut data = AttributeData {

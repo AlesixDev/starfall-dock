@@ -1,14 +1,16 @@
 use windows::Networking::Connectivity::{NetworkConnectivityLevel, NetworkInformation};
 use windows::Win32::Globalization::{
-    DATE_LONGDATE, ENUM_DATE_FORMATS_FLAGS, GetDateFormatEx, GetTimeFormatEx, TIME_NOSECONDS,
+    DATE_LONGDATE, ENUM_DATE_FORMATS_FLAGS, GetDateFormatEx, GetTimeFormatEx, TIME_FORMAT_FLAGS,
+    TIME_NOSECONDS,
 };
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{IMMDeviceEnumerator, MMDeviceEnumerator, eConsole, eRender};
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
-use windows::core::{PCWSTR, w};
+use windows::core::PCWSTR;
 
-use crate::util::from_wide;
+use crate::config::Config;
+use crate::util::{from_wide, wide};
 
 #[derive(Clone, PartialEq, Default)]
 pub struct Network {
@@ -53,18 +55,14 @@ pub struct Sampler {
 }
 
 impl Sampler {
-    pub fn sample(&mut self) -> Snapshot {
+    pub fn sample(&mut self, config: &Config) -> Snapshot {
         if self.ticks.is_multiple_of(SLOW_TICKS) {
             self.network = network();
             self.endpoint = default_endpoint();
         }
         self.ticks = self.ticks.wrapping_add(1);
         Snapshot {
-            clock: format!(
-                "{}   {}",
-                date(ENUM_DATE_FORMATS_FLAGS(0), w!("ddd d MMM")),
-                time()
-            ),
+            clock: clock(config),
             date: date(DATE_LONGDATE, PCWSTR::null()),
             network: self.network.clone(),
             volume: self.volume(),
@@ -105,18 +103,25 @@ impl Sampler {
     }
 }
 
+fn clock(config: &Config) -> String {
+    let time = time(config.clock_seconds);
+    if config.clock_date.trim().is_empty() {
+        return time;
+    }
+    let format = wide(&config.clock_date);
+    let date = date(ENUM_DATE_FORMATS_FLAGS(0), PCWSTR(format.as_ptr()));
+    format!("{date}   {time}")
+}
+
 /// Uses the user's regional format (including 12/24 h).
-fn time() -> String {
-    let mut buf = [0u16; 64];
-    unsafe {
-        GetTimeFormatEx(
-            PCWSTR::null(),
-            TIME_NOSECONDS,
-            None,
-            PCWSTR::null(),
-            Some(&mut buf),
-        )
+fn time(seconds: bool) -> String {
+    let flags = if seconds {
+        TIME_FORMAT_FLAGS(0)
+    } else {
+        TIME_NOSECONDS
     };
+    let mut buf = [0u16; 64];
+    unsafe { GetTimeFormatEx(PCWSTR::null(), flags, None, PCWSTR::null(), Some(&mut buf)) };
     from_wide(&buf)
 }
 

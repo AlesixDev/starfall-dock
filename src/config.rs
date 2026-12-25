@@ -2,6 +2,77 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use toml_edit::{DocumentMut, Item, Value};
 
+/// What is seen through the background of the bars.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Effect {
+    #[default]
+    None,
+    Blur,
+    Acrylic,
+}
+
+impl Effect {
+    /// `ACCENT_STATE` of `SetWindowCompositionAttribute`.
+    pub fn accent(self) -> Option<u32> {
+        match self {
+            Effect::None => None,
+            Effect::Blur => Some(3),
+            Effect::Acrylic => Some(4),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TopbarStyle {
+    /// From edge to edge.
+    #[default]
+    Full,
+    /// Rounded and separated from the edges.
+    Floating,
+    /// A separate block for each group.
+    Islands,
+}
+
+/// Something the top bar can show.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Module {
+    /// Current song.
+    Media,
+    /// Arrow with the icons of the apps in the background.
+    Tray,
+    /// Network, volume and battery.
+    Status,
+    Clock,
+    Power,
+}
+
+impl Module {
+    pub const ALL: [Module; 5] = [
+        Module::Media,
+        Module::Tray,
+        Module::Status,
+        Module::Clock,
+        Module::Power,
+    ];
+
+    /// As written in the config.
+    pub fn name(self) -> &'static str {
+        match self {
+            Module::Media => "media",
+            Module::Tray => "tray",
+            Module::Status => "status",
+            Module::Clock => "clock",
+            Module::Power => "power",
+        }
+    }
+}
+
+/// Keys of the parts of the top bar, from left to right.
+pub const ZONES: [&str; 3] = ["topbar_left", "topbar_center", "topbar_right"];
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -20,6 +91,22 @@ pub struct Config {
     /// How solid the background of each bar is, from 0 to 100.
     pub dock_opacity: u32,
     pub topbar_opacity: u32,
+    /// Gap between the dock and the edge of the screen, at 96 DPI.
+    pub dock_margin: u32,
+    /// At 96 DPI.
+    pub topbar_height: u32,
+    pub topbar_style: TopbarStyle,
+    /// What goes in each part, from left to right. Whatever is in none of them
+    /// is not shown.
+    pub topbar_left: Vec<Module>,
+    pub topbar_center: Vec<Module>,
+    pub topbar_right: Vec<Module>,
+    /// Windows date format (`ddd d MMM`); empty for no date.
+    pub clock_date: String,
+    pub clock_seconds: bool,
+    pub effect: Effect,
+    /// Background of both bars, as `#rrggbb`.
+    pub color: String,
 }
 
 impl Default for Config {
@@ -35,6 +122,16 @@ impl Default for Config {
             show_topbar: true,
             dock_opacity: 78,
             topbar_opacity: 78,
+            dock_margin: 0,
+            topbar_height: 30,
+            topbar_style: TopbarStyle::Full,
+            topbar_left: Vec::new(),
+            topbar_center: vec![Module::Media],
+            topbar_right: vec![Module::Tray, Module::Status, Module::Clock, Module::Power],
+            clock_date: "ddd d MMM".to_string(),
+            clock_seconds: false,
+            effect: Effect::None,
+            color: "#18181c".to_string(),
         }
     }
 }
@@ -46,9 +143,96 @@ impl Config {
         self.icon_size.clamp(16, 256) as f32
     }
 
+    pub fn dock_margin_logical(&self) -> f32 {
+        self.dock_margin.min(100) as f32
+    }
+
+    pub fn topbar_height_logical(&self) -> f32 {
+        self.topbar_height.clamp(24, 64) as f32
+    }
+
+    /// The default color if `color` is not valid.
+    pub fn rgb(&self) -> [u8; 3] {
+        parse_color(&self.color).unwrap_or([24, 24, 28])
+    }
+
+    /// What goes in each of `ZONES`. A repeated module counts only once.
+    pub fn zones(&self) -> [Vec<Module>; 3] {
+        let mut seen = Vec::new();
+        [&self.topbar_left, &self.topbar_center, &self.topbar_right].map(|zone| {
+            let mut kept = Vec::new();
+            for &module in zone {
+                if !seen.contains(&module) {
+                    seen.push(module);
+                    kept.push(module);
+                }
+            }
+            kept
+        })
+    }
+
+    fn set_zones(&mut self, [left, center, right]: [Vec<Module>; 3]) {
+        self.topbar_left = left;
+        self.topbar_center = center;
+        self.topbar_right = right;
+    }
+
+    /// Index in `ZONES`; `None` if it is not shown.
+    pub fn zone_of(&self, module: Module) -> Option<usize> {
+        self.zones().iter().position(|zone| zone.contains(&module))
+    }
+
+    /// Takes a module to the end of another zone, or hides it.
+    pub fn move_to(&mut self, module: Module, zone: Option<usize>) {
+        if self.zone_of(module) == zone {
+            return;
+        }
+        let mut zones = self.zones();
+        for zone in &mut zones {
+            zone.retain(|m| *m != module);
+        }
+        if let Some(zone) = zone {
+            zones[zone].push(module);
+        }
+        self.set_zones(zones);
+    }
+
+    /// Swaps a module with its neighbor in the same zone.
+    pub fn shift(&mut self, module: Module, by: isize) {
+        let mut zones = self.zones();
+        for zone in &mut zones {
+            if let Some(at) = zone.iter().position(|m| *m == module)
+                && let Some(to) = at.checked_add_signed(by).filter(|&to| to < zone.len())
+            {
+                zone.swap(at, to);
+            }
+        }
+        self.set_zones(zones);
+    }
+
+    /// Same config with one key changed; `None` if the value is not valid.
+    pub fn with(&self, key: &str, value: toml::Value) -> Option<Config> {
+        let mut table = toml::Table::try_from(self).ok()?;
+        table.insert(key.to_string(), value);
+        table.try_into().ok()
+    }
+
+    /// Text of a key, for the ones that hold a choice.
+    pub fn text(&self, key: &str) -> Option<String> {
+        let table = toml::Table::try_from(self).ok()?;
+        Some(table.get(key)?.as_str()?.to_string())
+    }
+
     pub fn tooltip_delay(&self) -> u32 {
         self.tooltip_delay_ms.clamp(0, 5_000)
     }
+}
+
+pub fn parse_color(text: &str) -> Option<[u8; 3]> {
+    let hex = text.strip_prefix('#').filter(|h| h.len() == 6)?;
+    let value = u32::from_str_radix(hex, 16).ok()?;
+    let [_, r, g, b] = value.to_be_bytes();
+    Some([r, g, b])
 }
 
 /// Percentage to alpha. Never 0: Windows lets the mouse through where a layered
@@ -117,11 +301,9 @@ fn parse(text: &str) -> Option<Config> {
     let found: toml::Table = toml::from_str(text).ok()?;
     let mut config = Config::default();
     for (key, value) in found {
-        let mut candidate = toml::Table::try_from(&config).ok()?;
-        candidate.insert(key.clone(), value);
-        match candidate.try_into() {
-            Ok(valid) => config = valid,
-            Err(e) => crate::util::dbg_log!("config: {key}: {e}"),
+        match config.with(&key, value) {
+            Some(valid) => config = valid,
+            None => crate::util::dbg_log!("config: {key} no es válido"),
         }
     }
     Some(config)
@@ -213,6 +395,40 @@ mod tests {
     #[test]
     fn opacity_never_lets_the_mouse_through() {
         assert_eq!([0, 50, 100, 900].map(alpha), [1, 128, 255, 255]);
+    }
+
+    #[test]
+    fn reads_colors_and_choices() {
+        let config =
+            parse("color = \"#0a141e\"\neffect = \"blur\"\ntopbar_style = \"x\"\n").unwrap();
+        assert_eq!(config.rgb(), [10, 20, 30]);
+        assert_eq!(config.effect, Effect::Blur);
+        assert_eq!(config.topbar_style, TopbarStyle::Full);
+        assert_eq!(config.text("effect").as_deref(), Some("blur"));
+        for bad in ["", "#fff", "0a141e", "#0a141g", "#ñañaña"] {
+            assert_eq!(parse_color(bad), None);
+        }
+    }
+
+    #[test]
+    fn modules_move_between_zones() {
+        use Module::*;
+        let mut config = Config::default();
+        config.move_to(Clock, Some(1));
+        config.shift(Clock, -1);
+        config.shift(Clock, -1);
+        config.move_to(Power, None);
+        assert_eq!(
+            config.zones(),
+            [vec![], vec![Clock, Media], vec![Tray, Status]]
+        );
+        assert_eq!(config.zone_of(Power), None);
+        config.topbar_left = vec![Clock, Clock];
+        assert_eq!(config.zones()[..2], [vec![Clock], vec![Media]]);
+        for module in Module::ALL {
+            let value = toml::Value::try_from(module).unwrap();
+            assert_eq!(value.as_str(), Some(module.name()));
+        }
     }
 
     #[test]

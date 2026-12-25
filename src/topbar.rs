@@ -21,11 +21,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::PCWSTR;
 
 use crate::appbar::{self, WM_APP_APPBAR};
-use crate::config::{self, Config};
+use crate::backdrop::Backdrop;
+use crate::config::{self, Config, Module, TopbarStyle};
 use crate::equalizer::{self, WM_APP_LEVELS};
 use crate::highlight::{ANIM_MS, Highlight, Spot, hover_color};
 use crate::media::{self, Track, WM_APP_MEDIA};
-use crate::render::{WHITE, bar_color, clear_rect, draw_rounded, fill_rect, fill_rounded};
+use crate::render::{
+    WHITE, bar_color, clear_rect, corner_radius, draw_rounded, fill_rect, fill_rounded,
+    stroke_rounded,
+};
 use crate::sysinfo::{Battery, Network, Sampler, Snapshot, Volume};
 use crate::text::{Font, TextRenderer};
 use crate::tray;
@@ -50,7 +54,8 @@ const PANEL_MS: u32 = 40;
 /// Runs only while the highlight is moving or fading.
 const TIMER_ANIM: usize = 5;
 
-const BAR_H: f32 = 30.0;
+/// Separation from the edges when it does not take the full width.
+const GAP: f32 = 6.0;
 const TIP_H: f32 = 26.0;
 const TIP_GAP: f32 = 6.0;
 const ICON: f32 = 16.0;
@@ -91,6 +96,8 @@ enum Kind {
 
 struct Segment {
     kind: Kind,
+    /// Index in `config::ZONES`.
+    zone: usize,
     left: i32,
     right: i32,
     glyphs: Vec<char>,
@@ -116,9 +123,10 @@ struct Topbar {
     hwnd: HWND,
     /// Dock window, which owns the app menu.
     dock: HWND,
-    tooltip_delay: u32,
-    /// Of the background.
-    alpha: u8,
+    config: Config,
+    backdrop: Backdrop,
+    /// Height of the bar itself, in pixels.
+    bar_h: i32,
     scale: f32,
     width: i32,
     top: i32,
@@ -196,8 +204,9 @@ pub fn open(dock: HWND, config: &Config) {
         let mut bar = Box::new(Topbar {
             hwnd,
             dock,
-            tooltip_delay: config.tooltip_delay(),
-            alpha: config::alpha(config.topbar_opacity),
+            config: config.clone(),
+            backdrop: Backdrop::default(),
+            bar_h: 1,
             scale: 1.0,
             width: 1,
             top: 0,
@@ -221,7 +230,7 @@ pub fn open(dock: HWND, config: &Config) {
             registered: appbar::add(hwnd, ABE_TOP),
             laying_out: false,
         });
-        bar.info = bar.sampler.sample();
+        bar.info = bar.sampler.sample(config);
         bar.relayout();
         bar.sync_equalizer();
         BAR.set(hwnd);
@@ -239,9 +248,14 @@ pub fn configure(config: &Config) {
     // SAFETY: same thread and same pointer the `WndProc` uses; it is null when
     // the topbar is closed.
     if let Some(bar) = unsafe { ptr.as_mut() } {
-        bar.tooltip_delay = config.tooltip_delay();
-        bar.alpha = config::alpha(config.topbar_opacity);
-        bar.redraw();
+        let old = std::mem::replace(&mut bar.config, config.clone());
+        bar.info = bar.sampler.sample(config);
+        bar.sync_equalizer();
+        if (old.topbar_height, old.topbar_style) != (config.topbar_height, config.topbar_style) {
+            bar.relayout();
+        } else {
+            bar.redraw();
+        }
     }
 }
 
@@ -312,6 +326,53 @@ impl Topbar {
         (logical * self.scale).round() as i32
     }
 
+    /// Space above the bar, and below it when reserving.
+    fn gap(&self) -> i32 {
+        match self.config.topbar_style {
+            TopbarStyle::Full => 0,
+            _ => self.px(GAP),
+        }
+    }
+
+    fn bar_bottom(&self) -> i32 {
+        self.gap() + self.bar_h
+    }
+
+    fn color(&self) -> Color {
+        bar_color(self.config.rgb(), config::alpha(self.config.topbar_opacity))
+    }
+
+    /// The pieces of background, in window coordinates.
+    fn shapes(&self) -> Vec<RECT> {
+        let (gap, pad) = (self.gap(), self.px(6.0));
+        let shape = |left, right| RECT {
+            left,
+            top: gap,
+            right,
+            bottom: gap + self.bar_h,
+        };
+        if self.config.topbar_style != TopbarStyle::Islands {
+            return vec![shape(gap, self.width - gap)];
+        }
+        (0..config::ZONES.len())
+            .filter_map(|zone| {
+                let group = || self.segments.iter().filter(|s| s.zone == zone);
+                let left = group().map(|s| s.left).min()?;
+                let right = group().map(|s| s.right).max()?;
+                Some(shape(left - pad, right + pad))
+            })
+            .collect()
+    }
+
+    fn radius(&self) -> i32 {
+        match self.config.topbar_style {
+            TopbarStyle::Full => 0,
+            _ => self
+                .px(corner_radius(self.config.effect))
+                .min(self.bar_h / 2),
+        }
+    }
+
     fn relayout(&mut self) {
         if self.laying_out {
             return;
@@ -320,19 +381,21 @@ impl Topbar {
         let dpi = crate::window::window_dpi(self.hwnd);
         let scale = dpi as f32 / 96.0;
         let monitor = appbar::monitor_rect();
-        let bar_h = (BAR_H * scale).round() as i32;
+        let bar_h = (self.config.topbar_height_logical() * scale).round() as i32;
+        let width = monitor.right - monitor.left;
+        if scale != self.scale || width != self.width || bar_h != self.bar_h || self.text.is_none()
+        {
+            self.scale = scale;
+            self.width = width;
+            self.bar_h = bar_h;
+            self.text = TextRenderer::new(width, bar_h.max(self.px(TIP_H)), scale);
+            media::set_cover_size(self.px(COVER) as u32);
+        }
         let rect = if self.registered {
-            appbar::reserve_edge(self.hwnd, ABE_TOP, bar_h)
+            appbar::reserve_edge(self.hwnd, ABE_TOP, bar_h + self.gap() * 2)
         } else {
             monitor
         };
-        let width = monitor.right - monitor.left;
-        if scale != self.scale || width != self.width || self.text.is_none() {
-            self.scale = scale;
-            self.width = width;
-            self.text = TextRenderer::new(width, bar_h, scale);
-            media::set_cover_size(self.px(COVER) as u32);
-        }
         self.top = rect.top;
         self.set_z();
         self.laying_out = false;
@@ -347,7 +410,7 @@ impl Topbar {
             + self
                 .panel
                 .as_ref()
-                .map_or(self.px(BAR_H), |p| p.rect.bottom);
+                .map_or(self.bar_bottom(), |p| p.rect.bottom);
         let dpi = (self.scale * 96.0).round() as u32;
         if self
             .dib
@@ -371,69 +434,109 @@ impl Topbar {
         set_z(self.hwnd, after);
     }
 
-    /// Right to left: the clock stays fixed near the edge and whatever changes
-    /// width pushes towards the center.
+    /// Each zone keeps its place: the left one grows to the right, the right one
+    /// to the left and the center one to both sides.
     fn build_segments(&mut self) {
         let Some(text) = &self.text else {
             return;
         };
         let pad = self.px(8.0);
-        let glyph_gap = self.px(GLYPH_GAP);
-        let mut right = self.width - self.px(6.0);
-        let mut segments = Vec::new();
-
-        let mut push = |kind, glyphs: Vec<char>, label: String| {
-            let mut w = pad * 2 + glyph_gap * (glyphs.len() as i32 - 1).max(0);
+        let margin = self.gap() + self.px(6.0);
+        let tray = tray::with_icons(|icons| icons.iter().any(|i| i.shown()));
+        let segment = |module: Module, zone: usize| {
+            let mut glyphs = Vec::new();
+            let mut label = String::new();
+            let kind = match module {
+                Module::Media => {
+                    self.track.as_ref()?;
+                    Kind::Media
+                }
+                Module::Tray if !tray => return None,
+                Module::Tray => {
+                    glyphs.push(if self.panel.is_some() {
+                        '\u{E70E}'
+                    } else {
+                        '\u{E70D}'
+                    });
+                    Kind::Chevron
+                }
+                Module::Status => {
+                    glyphs.push(network_glyph(&self.info.network));
+                    glyphs.extend(self.info.volume.as_ref().map(volume_glyph));
+                    glyphs.extend(self.info.battery.as_ref().map(battery_glyph));
+                    Kind::Status
+                }
+                Module::Clock => {
+                    label.clone_from(&self.info.clock);
+                    Kind::Clock
+                }
+                Module::Power => {
+                    glyphs.push('\u{E7E8}');
+                    Kind::Power
+                }
+            };
+            let mut width = pad * 2;
+            if kind == Kind::Media {
+                // Everything but the title, which takes what is left.
+                width += self.px(COVER) + pad * 2 + self.eq_width();
+            }
+            width += self.px(GLYPH_GAP) * (glyphs.len() as i32 - 1).max(0);
             for g in &glyphs {
-                w += text.measure(Font::Icon, g.encode_utf8(&mut [0; 4])).0;
+                width += text.measure(Font::Icon, g.encode_utf8(&mut [0; 4])).0;
             }
             if !label.is_empty() {
-                w += text.measure(Font::Text, &label).0;
+                width += text.measure(Font::Text, &label).0;
             }
-            segments.push(Segment {
+            Some(Segment {
                 kind,
-                left: right - w,
-                right,
+                zone,
+                left: 0,
+                right: width,
                 glyphs,
                 text: label,
-            });
-            right -= w;
+            })
         };
+        let mut zones: Vec<Vec<Segment>> = (self.config.zones().iter().enumerate())
+            .map(|(zone, modules)| modules.iter().filter_map(|&m| segment(m, zone)).collect())
+            .collect();
+        let widths: Vec<i32> = (zones.iter())
+            .map(|zone| zone.iter().map(|s| s.right).sum())
+            .collect();
 
-        push(Kind::Power, vec!['\u{E7E8}'], String::new());
-        push(Kind::Clock, Vec::new(), self.info.clock.clone());
-        let mut status = vec![network_glyph(&self.info.network)];
-        status.extend(self.info.volume.as_ref().map(volume_glyph));
-        status.extend(self.info.battery.as_ref().map(battery_glyph));
-        push(Kind::Status, status, String::new());
-        if tray::with_icons(|icons| icons.iter().any(|i| i.shown())) {
-            let glyph = if self.panel.is_some() {
-                '\u{E70E}'
-            } else {
-                '\u{E70D}'
-            };
-            push(Kind::Chevron, vec![glyph], String::new());
-        }
-
-        if let Some(track) = &self.track {
-            // Centered on the screen: the title is cut before it touches what
-            // is on the right.
-            let fixed = pad * 2 + self.px(COVER) + pad + pad + self.eq_width();
-            let center = self.width / 2;
-            let room = ((right - pad - center) * 2 - fixed).min(self.px(TITLE_MAX));
+        let media_zone =
+            (zones.iter()).position(|zone| zone.iter().any(|segment| segment.kind == Kind::Media));
+        if let (Some(zone), Some(track)) = (media_zone, &self.track) {
+            let room = title_room(self.width - margin * 2, &widths, zone, pad);
+            let room = room.min(self.px(TITLE_MAX));
             if room > 0 {
                 let label = ellipsize(&track.title, |s| text.measure(Font::Text, s).0 <= room);
-                let w = fixed + text.measure(Font::Text, &label).0;
-                segments.push(Segment {
-                    kind: Kind::Media,
-                    left: center - w / 2,
-                    right: center - w / 2 + w,
-                    glyphs: Vec::new(),
-                    text: label,
-                });
+                let width = text.measure(Font::Text, &label).0;
+                for segment in &mut zones[zone] {
+                    if segment.kind == Kind::Media {
+                        segment.right += width;
+                        segment.text.clone_from(&label);
+                    }
+                }
+            } else {
+                zones[zone].retain(|segment| segment.kind != Kind::Media);
             }
         }
-        self.segments = segments;
+
+        for (index, zone) in zones.iter_mut().enumerate() {
+            let width: i32 = zone.iter().map(|s| s.right).sum();
+            let mut x = match index {
+                0 => margin,
+                1 => (self.width - width) / 2,
+                _ => self.width - margin - width,
+            };
+            for segment in zone {
+                let width = segment.right;
+                segment.left = x;
+                x += width;
+                segment.right = x;
+            }
+        }
+        self.segments = zones.into_iter().flatten().collect();
     }
 
     fn eq_width(&self) -> i32 {
@@ -445,7 +548,7 @@ impl Topbar {
     fn eq_rect(&self) -> Option<RECT> {
         let seg = self.segments.iter().find(|s| s.kind == Kind::Media)?;
         let right = seg.right - self.px(8.0);
-        let top = (self.px(BAR_H) - self.px(EQ_H)) / 2;
+        let top = self.gap() + (self.bar_h - self.px(EQ_H)) / 2;
         Some(RECT {
             left: right - self.eq_width(),
             top,
@@ -456,7 +559,8 @@ impl Topbar {
 
     /// Measures only while there is something to see.
     fn sync_equalizer(&self) {
-        if self.track.as_ref().is_some_and(|t| t.playing) && !self.fullscreen {
+        let shown = self.config.zone_of(Module::Media).is_some();
+        if shown && self.track.as_ref().is_some_and(|t| t.playing) && !self.fullscreen {
             equalizer::start(self.hwnd);
         } else {
             equalizer::stop();
@@ -477,7 +581,8 @@ impl Topbar {
         let Some(rect) = to_rect(&area) else {
             return;
         };
-        clear_rect(&mut self.pixmap, rect, bar_color(self.alpha));
+        let color = self.color();
+        clear_rect(&mut self.pixmap, rect, color);
         if hovered {
             fill_rect(&mut self.pixmap, rect, hover_color(1.0));
         }
@@ -510,9 +615,9 @@ impl Topbar {
         let seg = self.segments.iter().find(|s| s.kind == Kind::Chevron)?;
         Some(RECT {
             left: seg.left,
-            top: 0,
+            top: self.gap(),
             right: seg.right,
-            bottom: self.px(BAR_H),
+            bottom: self.bar_bottom(),
         })
     }
 
@@ -679,9 +784,9 @@ impl Topbar {
         let inset = self.px(3.0);
         let rect = RECT {
             left: seg.left,
-            top: inset,
+            top: self.gap() + inset,
             right: seg.right,
-            bottom: self.px(BAR_H) - inset,
+            bottom: self.bar_bottom() - inset,
         };
         Some(Spot::new(false, &rect))
     }
@@ -715,8 +820,10 @@ impl Topbar {
         }
         self.ensure_surface();
 
-        let bar_h = self.px(BAR_H);
-        let mid = bar_h / 2;
+        let (bar_top, bar_bottom) = (self.gap(), self.bar_bottom());
+        let mid = (bar_top + bar_bottom) / 2;
+        let (color, shapes, round) = (self.color(), self.shapes(), self.radius());
+        let (full, scale) = (round == 0, self.scale);
         let pad = self.px(8.0);
         let icon = self.px(ICON);
         let cover_px = self.px(COVER);
@@ -734,12 +841,32 @@ impl Topbar {
         let pixmap = &mut self.pixmap;
 
         pixmap.fill(Color::TRANSPARENT);
-        let width = self.width as f32;
-        if let Some(rect) = Rect::from_ltrb(0.0, 0.0, width, bar_h as f32) {
-            fill_rect(pixmap, rect, bar_color(self.alpha));
-        }
-        if let Some(rect) = Rect::from_ltrb(0.0, bar_h as f32 - 1.0, width, bar_h as f32) {
-            fill_rect(pixmap, rect, Color::from_rgba8(255, 255, 255, 28));
+        for shape in &shapes {
+            let Some(rect) = to_rect(shape) else {
+                continue;
+            };
+            if full {
+                fill_rect(pixmap, rect, color);
+                let line = Rect::from_ltrb(
+                    rect.left(),
+                    rect.bottom() - 1.0,
+                    rect.right(),
+                    rect.bottom(),
+                );
+                if let Some(line) = line {
+                    fill_rect(pixmap, line, Color::from_rgba8(255, 255, 255, 28));
+                }
+                continue;
+            }
+            // The buttons can still be reached from the very edge.
+            if let Some(gap) = Rect::from_ltrb(rect.left(), 0.0, rect.right(), rect.top()) {
+                fill_rect(pixmap, gap, Color::from_rgba8(0, 0, 0, 1));
+            }
+            fill_rounded(pixmap, rect, round as f32, color);
+            if let Some(inner) = rect.inset(0.5, 0.5) {
+                let line = Color::from_rgba8(255, 255, 255, 28);
+                stroke_rounded(pixmap, inner, round as f32, line, scale);
+            }
         }
 
         if let Some(h) = highlight.filter(|h| !h.spot.in_panel) {
@@ -752,9 +879,9 @@ impl Topbar {
                 && self.panel.is_some()
                 && let Some(rect) = to_rect(&RECT {
                     left: seg.left,
-                    top: inset,
+                    top: bar_top + inset,
                     right: seg.right,
-                    bottom: bar_h - inset,
+                    bottom: bar_bottom - inset,
                 })
             {
                 let covered = highlight
@@ -840,7 +967,7 @@ impl Topbar {
 
         if let Some((kind, label)) = tip {
             // Below the bar or, if open, below the panel: never covers it.
-            let top = self.panel.as_ref().map_or(bar_h, |p| p.rect.bottom) + tip_gap;
+            let top = self.panel.as_ref().map_or(bar_bottom, |p| p.rect.bottom) + tip_gap;
             let center = match kind {
                 Kind::Tray(index) => self
                     .panel
@@ -872,11 +999,27 @@ impl Topbar {
             dib.blit(&self.pixmap);
             dib.push_to(self.hwnd, 0, self.top);
         }
+        self.sync_backdrop();
+    }
+
+    /// Moves the background effect to where the bar is now.
+    fn sync_backdrop(&mut self) {
+        let mut shapes = self.shapes();
+        if self.fullscreen {
+            shapes.clear();
+        }
+        for shape in &mut shapes {
+            shape.top += self.top;
+            shape.bottom += self.top;
+        }
+        let rounded = self.radius() > 0;
+        self.backdrop
+            .update(self.hwnd, self.config.effect, &shapes, rounded);
     }
 
     /// Rereads the state and repaints only if something visible changed.
     fn refresh(&mut self) {
-        let info = self.sampler.sample();
+        let info = self.sampler.sample(&self.config);
         let tray = tray::tick();
         if info != self.info || tray {
             self.info = info;
@@ -888,7 +1031,7 @@ impl Topbar {
 
     fn hit(&self, lparam: LPARAM) -> Option<Kind> {
         let (x, y) = unpack_point(lparam);
-        if y >= self.px(BAR_H) {
+        if y >= self.bar_bottom() {
             return self
                 .panel
                 .iter()
@@ -913,7 +1056,7 @@ impl Topbar {
                 SetTimer(
                     Some(self.hwnd),
                     TIMER_TOOLTIP,
-                    self.tooltip_delay.max(1),
+                    self.config.tooltip_delay().max(1),
                     None,
                 )
             };
@@ -932,7 +1075,7 @@ impl Topbar {
     fn on_button(&mut self, msg: u32, lparam: LPARAM) {
         self.hide_tooltip();
         self.redraw();
-        let in_bar = unpack_point(lparam).1 < self.px(BAR_H);
+        let in_bar = unpack_point(lparam).1 < self.bar_bottom();
         let hit = self.hit(lparam);
         // The click that closes the menu is pressed on it but may be released
         // here: without this it would open it again.
@@ -975,6 +1118,20 @@ impl Topbar {
             _ => {}
         }
     }
+}
+
+/// Room left for the title of the song, which is in `zone`, without any zone
+/// touching another. `widths` are those of the zones without the title.
+fn title_room(width: i32, widths: &[i32], zone: usize, pad: i32) -> i32 {
+    let [left, center, right] = [widths[0], widths[1], widths[2]];
+    if zone == 1 {
+        // It grows to both sides: the busiest one is what limits it.
+        return width - (left.max(right) + pad) * 2 - center;
+    }
+    if center == 0 {
+        return width - left - right - pad;
+    }
+    (width - center) / 2 - pad - widths[zone]
 }
 
 /// Trims `text` with an ellipsis until `fits` accepts it.
@@ -1062,7 +1219,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     // The percentage can only be read in the tooltip: show it
                     // now.
                     bar.tooltip = true;
-                    bar.info = bar.sampler.sample();
+                    bar.info = bar.sampler.sample(&bar.config);
                     bar.redraw();
                 }
             }
@@ -1090,6 +1247,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 ABN_FULLSCREENAPP => {
                     bar.fullscreen = lparam.0 != 0;
                     bar.set_z();
+                    bar.sync_backdrop();
                     bar.sync_equalizer();
                 }
                 ABN_POSCHANGED => bar.relayout(),
@@ -1135,7 +1293,15 @@ pub fn explorer_restarted() {
 
 #[cfg(test)]
 mod tests {
-    use super::ellipsize;
+    use super::{ellipsize, title_room};
+
+    #[test]
+    fn the_title_never_pushes_other_zones() {
+        assert_eq!(title_room(1000, &[0, 100, 200], 1, 10), 480);
+        assert_eq!(title_room(1000, &[100, 0, 200], 0, 10), 690);
+        assert_eq!(title_room(1000, &[100, 300, 200], 0, 10), 240);
+        assert!(title_room(300, &[0, 100, 200], 1, 10) < 0);
+    }
 
     #[test]
     fn long_titles_are_cut() {
